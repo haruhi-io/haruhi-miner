@@ -1,0 +1,142 @@
+"""Join a Haruhi network as a miner: one command, no open ports (ROADMAP 1.7).
+
+    python -m miner.launch --gateway https://gateway.example
+    docker run -v haruhi:/data -e GATEWAY_URL=https://gateway.example ghcr.io/<you>/haruhi-miner
+
+First run:
+  1. picks the model (MODEL_ID, default tinyllama-1.1b-q4) from the registry,
+     downloads its GGUF from Hugging Face into MODELS_DIR and checks the
+     pinned sha256 (a wrong file is deleted, never served)
+  2. creates this miner's node key (DATA_DIR/node.json): the gateway names
+     you after it, so nobody can pose as you
+  3. uses MINER_ADDRESS for payouts, or creates a wallet in
+     DATA_DIR/wallet.json and prints its address - back that file up
+Then it loads the model and pulls jobs from the gateway.
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+import signal
+import sys
+import threading
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+REGISTRY = Path(os.getenv("MODEL_REGISTRY", ROOT / "config" / "model_registry.json"))
+
+
+def registry_entry(model_id: str) -> dict:
+    for m in json.loads(REGISTRY.read_text("utf-8"))["models"]:
+        if m["model_id"] == model_id:
+            return m
+    raise SystemExit(f"model {model_id!r} is not in {REGISTRY}")
+
+
+def sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def ensure_model(model_id: str, models_dir: Path, log=print) -> Path:
+    """Return a verified local GGUF for model_id, downloading it if needed."""
+    entry = registry_entry(model_id)
+    dl = entry.get("download")
+    want = entry.get("gguf_sha256")
+    if not dl or not want:
+        raise SystemExit(
+            f"{model_id!r} has no pinned download in the registry; set MODEL_PATH to your own GGUF"
+        )
+    path = models_dir / dl["file"]
+    stamp = path.with_suffix(path.suffix + ".sha256")
+    if path.is_file() and stamp.is_file() and stamp.read_text().strip() == want:
+        return path  # verified on an earlier run
+    if not path.is_file():
+        from huggingface_hub import hf_hub_download
+
+        size = dl.get("size_bytes")
+        log(f"[miner] downloading {dl['repo']}/{dl['file']}"
+            + (f" ({size / 1e9:.2f} GB)" if size else "") + " ...")
+        models_dir.mkdir(parents=True, exist_ok=True)
+        path = Path(hf_hub_download(repo_id=dl["repo"], filename=dl["file"], local_dir=str(models_dir)))
+    log("[miner] checking model hash ...")
+    got = sha256_file(path)
+    if got != want:
+        path.unlink(missing_ok=True)
+        raise SystemExit(f"model hash mismatch for {model_id}: got {got}, registry pins {want}. File deleted.")
+    stamp.write_text(want)
+    return path
+
+
+def payout_address(data_dir: Path, log=print) -> str:
+    addr = os.getenv("MINER_ADDRESS", "").strip()
+    if addr:
+        return addr
+    from wallet.store import WalletStore
+
+    path = data_dir / "wallet.json"
+    store = WalletStore(path)
+    try:
+        return store.get(label="miner").address
+    except Exception:  # noqa: BLE001
+        acct = store.create("miner")
+        log(f"[miner] created payout wallet {acct.address}")
+        log(f"[miner] its private key is in {path}: back that file up, it holds your coins")
+        return acct.address
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--gateway", default=os.getenv("GATEWAY_URL", ""))
+    ap.add_argument("--model-id", default=os.getenv("MODEL_ID", "tinyllama-1.1b-q4"))
+    ap.add_argument("--model-path", default=os.getenv("MODEL_PATH", ""))
+    ap.add_argument("--data-dir", default=os.getenv("DATA_DIR", str(ROOT / "data" / "miner")))
+    ap.add_argument("--models-dir", default=os.getenv("MODELS_DIR", str(ROOT / "models")))
+    ap.add_argument("--prepare-only", action="store_true", help="download + verify, create keys, then exit")
+    args = ap.parse_args(argv)
+    if not args.gateway and not args.prepare_only:
+        ap.error("set --gateway or GATEWAY_URL (the network's gateway, e.g. https://gateway.example)")
+
+    data_dir = Path(args.data_dir)
+    data_dir.mkdir(parents=True, exist_ok=True)
+    model_path = Path(args.model_path) if args.model_path else ensure_model(args.model_id, Path(args.models_dir))
+
+    from shard.transport import NodeIdentity
+
+    identity = NodeIdentity.load_or_create(data_dir / "node.json")
+    address = payout_address(data_dir)
+    print(f"[miner] node key {identity.node_id[:16]}...  payout {address}")
+    if args.prepare_only:
+        print(f"[miner] ready: {model_path}")
+        return 0
+
+    os.environ["MINER_ADDRESS"] = address
+    from miner.pull_client import PullClient
+    from miner.worker import MinerWorker
+
+    worker = MinerWorker(
+        miner_id=f"m-{identity.node_id[:16]}",
+        model_path=str(model_path),
+        model_id=args.model_id,
+        require_gguf=True,
+        payout_address=address,
+    )
+    stop = threading.Event()
+    for sig in (signal.SIGINT, signal.SIGTERM):
+        try:
+            signal.signal(sig, lambda *_: stop.set())
+        except ValueError:  # not the main thread
+            pass
+    print(f"[miner] serving {args.model_id} with {worker.parallel} slots; Ctrl+C to stop")
+    PullClient(worker, args.gateway, identity).run(stop)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

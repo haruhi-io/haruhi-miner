@@ -1,0 +1,83 @@
+{
+  "models": [
+    {
+      "model_id": "pouw-mock",
+      "size_class": "mock",
+      "min_ram_gb": 0,
+      "suggested_price_atoms_per_1k": 1000,
+      "gguf_sha256": null,
+      "description": "Deterministic mock backend for protocol tests"
+    },
+    {
+      "model_id": "tinyllama-1.1b-q4",
+      "size_class": "1b",
+      "min_ram_gb": 2,
+      "suggested_price_atoms_per_1k": 25000,
+      "gguf_sha256": "9fecc3b3cd76bba89d504f29b616eedf7da85b96540e490ca5824d3f7d2776a0",
+      "description": "TinyLlama 1.1B Chat Q4_K_M \u2014 CPU demo",
+      "download": {
+        "repo": "TheBloke/TinyLlama-1.1B-Chat-v1.0-GGUF",
+        "file": "tinyllama-1.1b-chat-v1.0.Q4_K_M.gguf",
+        "size_bytes": 668788096
+      }
+    },
+    {
+      "model_id": "pouw-cpu-8b",
+      "size_class": "8b",
+      "min_ram_gb": 10,
+      "suggested_price_atoms_per_1k": 100000,
+      "gguf_sha256": null,
+      "description": "Generic 8B Q4 class (miner must host matching GGUF)",
+      "shard": {
+        "layers": 32,
+        "hidden_size": 4096,
+        "weights_gb": 4.9,
+        "kv_gb_per_layer": 0.017,
+        "replicas": 3,
+        "manifest_root": null
+      }
+    },
+    {
+      "model_id": "pouw-cpu-13b",
+      "size_class": "13b",
+      "min_ram_gb": 16,
+      "suggested_price_atoms_per_1k": 200000,
+      "gguf_sha256": null,
+      "description": "Generic 13B Q4 class"
+    },
+    {
+      "model_id": "pouw-cpu-32b-sharded",
+      "size_class": "32b",
+      "min_ram_gb": 24,
+      "suggested_price_atoms_per_1k": 400000,
+      "gguf_sha256": null,
+      "description": "32B Q4_K_M class \u2014 pipeline-sharded across nodes, frontier holds the canonical copy",
+      "sharding": "pipeline_v2",
+      "shard": {
+        "layers": 64,
+        "hidden_size": 5120,
+        "weights_gb": 19.9,
+        "kv_gb_per_layer": 0.017,
+        "replicas": 3,
+        "manifest_root": null
+      }
+    },
+    {
+      "model_id": "pouw-cpu-72b-sharded",
+      "size_class": "72b",
+      "min_ram_gb": 52,
+      "suggested_price_atoms_per_1k": 800000,
+      "gguf_sha256": null,
+      "description": "72B Q4_K_M class \u2014 pipeline-sharded across nodes, frontier holds the canonical copy",
+      "sharding": "pipeline_v2",
+      "shard": {
+        "layers": 80,
+        "hidden_size": 8192,
+        "weights_gb": 47.4,
+        "kv_gb_per_layer": 0.017,
+        "replicas": 2,
+        "manifest_root": null
+      }
+    }
+  ]
+}

@@ -1,0 +1,23 @@
+# Run a Haruhi miner. Outbound HTTPS only: no port forwarding.
+#
+#   docker compose up -d
+#   docker compose logs -f        # shows your payout address on first start
+#
+# /data keeps your miner key and payout wallet: back up the volume (or set
+# MINER_ADDRESS to an address you already own).
+name: haruhi-miner
+services:
+  miner:
+    image: ghcr.io/haruhi-io/haruhi-miner:latest
+    restart: unless-stopped
+    environment:
+      GATEWAY_URL: ${GATEWAY_URL:-https://gateway.haruhi.io}
+      MINER_ADDRESS: ${MINER_ADDRESS:-}
+      MODEL_ID: ${MODEL_ID:-tinyllama-1.1b-q4}
+      N_PARALLEL: ${N_PARALLEL:-4}
+      N_THREADS: ${N_THREADS:-}
+      PRICE_ATOMS_PER_1K: ${PRICE_ATOMS_PER_1K:-25000}
+    volumes:
+      - haruhi-miner:/data
+volumes:
+  haruhi-miner:
