@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import os
+import re
 import threading
 import time
 from pathlib import Path
@@ -22,6 +24,31 @@ class MinerBusyError(RuntimeError):
 
 SYSTEM_PROMPT = "You are a helpful assistant on the PoUW mineable network."
 _ROLES = ("system", "user", "assistant")
+
+# Reasoning models (Qwen3) think out loud by default, so users would pay for
+# hidden reasoning tokens. For models flagged `disable_thinking` in the
+# registry, the prompt gets the empty think block that Qwen3's own template
+# adds when enable_thinking=false, and any think block left in the output is
+# removed.
+EMPTY_THINK = "<think>\n\n</think>\n\n"
+_THINK_RE = re.compile(r"<think>.*?(</think>|$)", re.DOTALL)
+_REGISTRY = Path(__file__).resolve().parents[1] / "config" / "model_registry.json"
+
+
+def strip_thinking(text: str) -> str:
+    return _THINK_RE.sub("", text).strip()
+
+
+def registry_flags(model_id: str) -> dict[str, Any]:
+    """The registry entry for model_id ({} if unknown or unreadable)."""
+    path = Path(os.getenv("MODEL_REGISTRY") or _REGISTRY)
+    try:
+        for m in json.loads(path.read_text("utf-8"))["models"]:
+            if m.get("model_id") == model_id:
+                return m
+    except (OSError, ValueError, KeyError):
+        pass
+    return {}
 
 
 def chat_messages(prompt: str) -> list[dict[str, str]]:
@@ -78,6 +105,7 @@ class MinerWorker:
         self.n_parallel = max(1, int(os.getenv("N_PARALLEL") or 4))
         self._engine: Any = None
         self._chat_formatter: Any = None
+        self.disable_thinking = bool(registry_flags(self.model_id).get("disable_thinking"))
 
         if self.model_path:
             self._load_llama(self.model_path)
@@ -224,12 +252,16 @@ class MinerWorker:
         if self._chat_formatter is not None:
             res = self._chat_formatter(messages=chat_messages(job.prompt))
             stop = res.stop if isinstance(res.stop, list) else ([res.stop] if res.stop else [])
-            tokens = llm.tokenize(res.prompt.encode("utf-8"), add_bos=not res.added_special, special=True)
+            prompt = res.prompt + (EMPTY_THINK if self.disable_thinking else "")
+            tokens = llm.tokenize(prompt.encode("utf-8"), add_bos=not res.added_special, special=True)
         else:
             stop = ["\nuser:", "\nsystem:"]
             tokens = llm.tokenize(self._format_prompt(job).encode("utf-8"), add_bos=True)
         text, n = self._engine.submit(tokens, job.max_tokens, temperature=job.temperature, stop=stop)
-        return text.strip(), max(1, n)
+        return self._clean(text), max(1, n)
+
+    def _clean(self, text: str) -> str:
+        return strip_thinking(text) if self.disable_thinking else text.strip()
 
     def run_job(self, job: InferenceJob) -> JobResult:
         if self._llm is not None and job.model_id and job.model_id not in self.served_model_ids():
@@ -286,12 +318,15 @@ class MinerWorker:
         if hasattr(self._llm, "create_chat_completion"):
             try:
                 messages = chat_messages(job.prompt)
+                if self.disable_thinking:
+                    # Qwen3's soft switch; the chat API can't take enable_thinking.
+                    messages[-1] = {**messages[-1], "content": messages[-1]["content"] + " /no_think"}
                 result = self._llm.create_chat_completion(
                     messages=messages,
                     temperature=job.temperature,
                     max_tokens=job.max_tokens,
                 )
-                text = result["choices"][0]["message"]["content"].strip()
+                text = self._clean(result["choices"][0]["message"]["content"] or "")
                 usage = result.get("usage") or {}
                 tokens = int(
                     usage.get("completion_tokens")
@@ -308,7 +343,7 @@ class MinerWorker:
             echo=False,
             stop=["\nuser:", "\nsystem:"],
         )
-        text = result["choices"][0]["text"].strip()
+        text = self._clean(result["choices"][0]["text"])
         usage = result.get("usage") or {}
         tokens = int(usage.get("completion_tokens") or max(1, len(text.split())))
         return text, tokens

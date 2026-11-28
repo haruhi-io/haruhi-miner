@@ -26,12 +26,20 @@
       "size_class": "8b",
       "min_ram_gb": 10,
       "suggested_price_atoms_per_1k": 100000,
-      "gguf_sha256": null,
-      "description": "Generic 8B Q4 class (miner must host matching GGUF)",
+      "gguf_sha256": "d98cdcbd03e17ce47681435b5150e34c1417f50b5c0019dd560e4882c5745785",
+      "description": "Qwen3-8B Q4_K_M, thinking off (GO-LIVE 3.14, pinned 2026-11-28)",
+      "license": "apache-2.0",
+      "disable_thinking": true,
+      "download": {
+        "repo": "Qwen/Qwen3-8B-GGUF",
+        "file": "Qwen3-8B-Q4_K_M.gguf",
+        "revision": "7c41481f57cb95916b40956ab2f0b139b296d974",
+        "size_bytes": 5027783488
+      },
       "shard": {
-        "layers": 32,
+        "layers": 36,
         "hidden_size": 4096,
-        "weights_gb": 4.9,
+        "weights_gb": 5.0,
         "kv_gb_per_layer": 0.017,
         "replicas": 3,
         "manifest_root": null

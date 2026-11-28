@@ -64,7 +64,8 @@ def ensure_model(model_id: str, models_dir: Path, log=print) -> Path:
         log(f"[miner] downloading {dl['repo']}/{dl['file']}"
             + (f" ({size / 1e9:.2f} GB)" if size else "") + " ...")
         models_dir.mkdir(parents=True, exist_ok=True)
-        path = Path(hf_hub_download(repo_id=dl["repo"], filename=dl["file"], local_dir=str(models_dir)))
+        path = Path(hf_hub_download(repo_id=dl["repo"], filename=dl["file"],
+                                    revision=dl.get("revision"), local_dir=str(models_dir)))
     log("[miner] checking model hash ...")
     got = sha256_file(path)
     if got != want:
