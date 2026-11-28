@@ -41,6 +41,10 @@ class PullClient:
         self.miner_id: str | None = None
         self.jobs_done = 0
         self.jobs_failed = 0
+        # For the dashboard: last answer from the gateway, last job, last error.
+        self.last_ok_at: float | None = None
+        self.last_job_at: float | None = None
+        self.last_error: str | None = None
         self._lock = threading.Lock()
 
     # ------------------------------------------------------------ wire
@@ -72,10 +76,12 @@ class PullClient:
         r = self._post("/v1/miner/poll", {"offer": self._offer(), "wait_s": self.wait_s}, self.wait_s + 15)
         if r.status_code == 204:
             self._note_id(r)
+            self._mark_ok()
             return False
         if r.status_code != 200:
             raise RuntimeError(f"poll refused ({r.status_code}): {r.text[:300]}")
         self._note_id(r)
+        self._mark_ok()
         job = InferenceJob.model_validate_json(r.content)
         payload: dict[str, Any] = {"job_id": job.job_id}
         try:
@@ -87,6 +93,7 @@ class PullClient:
         with self._lock:
             if ok:
                 self.jobs_done += 1
+                self.last_job_at = time.time()
             else:
                 self.jobs_failed += 1
         if r.status_code != 200:
@@ -94,6 +101,10 @@ class PullClient:
         elif "error" in payload:
             self.log(f"[miner] job {job.job_id} failed: {payload['error']}")
         return True
+
+    def _mark_ok(self) -> None:
+        self.last_ok_at = time.time()
+        self.last_error = None
 
     def _note_id(self, r) -> None:
         mid = r.headers.get("X-Miner-Id")
@@ -108,6 +119,7 @@ class PullClient:
                 self.poll_once()
                 backoff = 2.0
             except Exception as exc:  # noqa: BLE001 - network blips, gateway restarts
+                self.last_error = str(exc)[:300]
                 self.log(f"[miner] {exc}; retrying in {backoff:.0f}s")
                 stop.wait(backoff)
                 backoff = min(backoff * 2, 60.0)
@@ -130,5 +142,7 @@ class PullClient:
                     last = now
         finally:
             stop.set()
+            # Room for a poll in progress to return and a job in hand to finish
+            # and be delivered, so stopping (or a dashboard restart) loses no work.
             for t in threads:
-                t.join(timeout=self.wait_s + 20)
+                t.join(timeout=self.wait_s + 120)

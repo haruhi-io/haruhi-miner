@@ -14,6 +14,8 @@ from wallet.address import is_valid_address
 from wallet.store import WalletStore
 
 ATOMS_PER_COIN = 100_000_000
+# The chain's default MIN_TX_FEE_ATOMS (chain/node.py); a send below it is refused.
+DEFAULT_FEE_ATOMS = 1000
 
 
 def _store(path: str | None) -> WalletStore:
@@ -161,7 +163,9 @@ def cmd_history(args: argparse.Namespace) -> None:
 
 
 def _add_wallet_path(p: argparse.ArgumentParser) -> None:
-    p.add_argument("--wallet", help="Path to wallet.json")
+    # SUPPRESS: when omitted here, keep a --wallet given before the subcommand
+    # instead of overwriting it with None.
+    p.add_argument("--wallet", default=argparse.SUPPRESS, help="Path to wallet.json")
 
 
 def main(argv: list[str] | None = None) -> None:
@@ -212,7 +216,8 @@ def main(argv: list[str] | None = None) -> None:
     p_send.add_argument("--coins", type=float, help="Amount in coins")
     p_send.add_argument("--atoms", type=int, default=0, help="Amount in atoms (if --coins omitted)")
     p_send.add_argument("--fee-coins", type=float, dest="fee_coins")
-    p_send.add_argument("--fee-atoms", type=int, default=0, dest="fee_atoms")
+    p_send.add_argument("--fee-atoms", type=int, default=DEFAULT_FEE_ATOMS, dest="fee_atoms",
+                        help=f"default {DEFAULT_FEE_ATOMS}, the chain's minimum")
     p_send.add_argument("--chain", help="Chain node base URL")
     p_send.set_defaults(func=cmd_send)
 

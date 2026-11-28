@@ -17,6 +17,8 @@ services:
       N_PARALLEL: ${N_PARALLEL:-4}
       N_THREADS: ${N_THREADS:-}
       PRICE_ATOMS_PER_1K: ${PRICE_ATOMS_PER_1K:-25000}
+    ports:
+      - "127.0.0.1:8765:8765"   # dashboard: http://127.0.0.1:8765
     volumes:
       - haruhi-miner:/data
 volumes:

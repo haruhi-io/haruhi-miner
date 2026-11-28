@@ -105,6 +105,11 @@ def main(argv: list[str] | None = None) -> int:
 
     data_dir = Path(args.data_dir)
     data_dir.mkdir(parents=True, exist_ok=True)
+    from miner import dashboard
+
+    saved = dashboard.apply_settings(data_dir)  # threads/slots/RAM chosen on the dashboard
+    if saved:
+        print(f"[miner] dashboard settings: {saved}")
     model_path = Path(args.model_path) if args.model_path else ensure_model(args.model_id, Path(args.models_dir))
 
     from shard.transport import NodeIdentity
@@ -133,9 +138,64 @@ def main(argv: list[str] | None = None) -> int:
             signal.signal(sig, lambda *_: stop.set())
         except ValueError:  # not the main thread
             pass
+    restart = threading.Event()
+
+    def request_restart() -> None:
+        # Drain first: stop taking jobs, finish the ones in hand, then start
+        # again. Killing a job mid-run makes its sender wait for a timeout.
+        print("[miner] restart requested: finishing jobs in hand ...")
+        restart.set()
+        stop.set()
+
+    pull = PullClient(worker, args.gateway, identity)
+    _start_dashboard(dashboard, worker, pull, args.gateway, address, data_dir, request_restart)
     print(f"[miner] serving {args.model_id} with {worker.parallel} slots; Ctrl+C to stop")
-    PullClient(worker, args.gateway, identity).run(stop)
+    pull.run(stop)
+    if restart.is_set():
+        print("[miner] restarting")
+        dashboard.restart_process()
     return 0
+
+
+def _local_wallet_for(address: str, wallet: Path) -> Path | None:
+    """The local wallet file, if it holds the payout key (MINER_ADDRESS may be anyone's)."""
+    if not wallet.is_file():
+        return None
+    from wallet.store import WalletStore
+
+    try:
+        return wallet if any(a.address == address for a in WalletStore(wallet).accounts) else None
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _start_dashboard(dashboard, worker, pull, gateway: str, address: str, data_dir: Path,
+                     restart) -> None:
+    if os.getenv("DASHBOARD", "1").strip().lower() in ("0", "false", "no", "off"):
+        return
+    from miner.capacity import _machine_ram_gb
+
+    host = os.getenv("DASHBOARD_HOST", "127.0.0.1")
+    port = int(os.getenv("DASHBOARD_PORT") or 8765)
+    state = dashboard.MinerState(
+        worker=worker,
+        pull=pull,
+        gateway=gateway,
+        chain_url=os.getenv("CHAIN_URL") or gateway.rstrip("/") + "/chain",
+        payout_address=address,
+        data_dir=data_dir,
+        wallet_path=_local_wallet_for(address, data_dir / "wallet.json"),
+        machine_ram_gb=_machine_ram_gb(),
+        frontier_url=os.getenv("FRONTIER_TRACKER_URL", ""),
+        frontier_link=os.getenv("FRONTIER_TRACKER_LINK", ""),
+    )
+    try:
+        dashboard.start(state, host, port, restart=restart)
+    except OSError as exc:  # port taken: mining matters more than the page
+        print(f"[miner] dashboard off: can't listen on {host}:{port} ({exc})")
+        return
+    shown = "127.0.0.1" if host in ("0.0.0.0", "::") else host
+    print(f"[miner] dashboard: http://{shown}:{port}")
 
 
 if __name__ == "__main__":

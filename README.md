@@ -14,6 +14,7 @@ Mine [Haruhi](https://haruhi.io) by answering AI requests with your computer's C
 
 ```sh
 docker run -d --name haruhi-miner --restart unless-stopped \
+  -p 127.0.0.1:8765:8765 \
   -v haruhi-miner:/data \
   ghcr.io/haruhi-io/haruhi-miner:latest
 ```
@@ -34,6 +35,12 @@ When you see `connected to https://gateway.haruhi.io as m-…`, you're mining.
 
 Prefer Compose? `docker compose up -d` in this folder does the same.
 
+## Your dashboard
+
+Open **http://127.0.0.1:8765** in a browser on the same computer. It shows whether you're connected, your model, jobs done, coins earned and your payout address. It can also show your wallet's seed phrase for backup, and has sliders for CPU threads, batch slots and the RAM you offer. Settings are saved in the volume and apply when you press **Restart miner**.
+
+The `-p 127.0.0.1:…` part keeps the dashboard private to your computer. Don't change it to `-p 8765:8765`: that would let other machines on your network open it, and the page can show your seed phrase.
+
 ## Keep your coins
 
 Your wallet's private key lives in the `haruhi-miner` Docker volume. Back it up:
@@ -46,7 +53,7 @@ If you'd rather be paid to an address you already have (for example from the [Ha
 
 ## Settings
 
-Add any of these to the `docker run` command as `-e NAME=value`:
+Add any of these to the `docker run` command as `-e NAME=value`. Threads, batch slots and RAM can also be set on the dashboard, and what you save there wins over these:
 
 | Setting | Default | What it does |
 |---|---|---|
@@ -55,6 +62,7 @@ Add any of these to the `docker run` command as `-e NAME=value`:
 | `PRICE_ATOMS_PER_1K` | 25000 | Your asking price per 1,000 tokens. The cheapest miner gets the request |
 | `MINER_ADDRESS` | (new wallet) | Pay rewards to this address |
 | `MINER_RAM_GB` | detected | RAM to advertise. Can only lower the detected amount |
+| `DASHBOARD` | 1 | Set to 0 to turn the dashboard off |
 
 ## Check your balance
 

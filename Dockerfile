@@ -1,7 +1,7 @@
 # Haruhi miner. Pulls jobs from the gateway: no open ports needed.
 #
 #   docker run -d --name haruhi-miner --restart unless-stopped \
-#     -v haruhi-miner:/data ghcr.io/haruhi-io/haruhi-miner:latest
+#     -p 127.0.0.1:8765:8765 -v haruhi-miner:/data ghcr.io/haruhi-io/haruhi-miner:latest
 #
 # First start downloads the model into /data/models and checks its pinned hash,
 # then creates /data/node.json (miner identity) and /data/wallet.json (payouts).
@@ -44,6 +44,9 @@ ENV PYTHONPATH=/app \
     HF_HOME=/data/hf \
     MODEL_ID=tinyllama-1.1b-q4 \
     N_PARALLEL=4 \
-    N_CTX=2048
+    N_CTX=2048 \
+    DASHBOARD_HOST=0.0.0.0
+# Dashboard (ROADMAP 1.9). Publish it to this machine only: -p 127.0.0.1:8765:8765
+EXPOSE 8765
 VOLUME ["/data"]
 CMD ["python", "-m", "miner.launch"]
