@@ -5,6 +5,7 @@
       "size_class": "mock",
       "min_ram_gb": 0,
       "suggested_price_atoms_per_1k": 1000,
+      "work_weight": 1,
       "gguf_sha256": null,
       "description": "Deterministic mock backend for protocol tests"
     },
@@ -13,6 +14,7 @@
       "size_class": "1b",
       "min_ram_gb": 2,
       "suggested_price_atoms_per_1k": 25000,
+      "work_weight": 1,
       "gguf_sha256": "9fecc3b3cd76bba89d504f29b616eedf7da85b96540e490ca5824d3f7d2776a0",
       "description": "TinyLlama 1.1B Chat Q4_K_M \u2014 CPU demo",
       "download": {
@@ -26,6 +28,7 @@
       "size_class": "8b",
       "min_ram_gb": 10,
       "suggested_price_atoms_per_1k": 100000,
+      "work_weight": 3,
       "gguf_sha256": "d98cdcbd03e17ce47681435b5150e34c1417f50b5c0019dd560e4882c5745785",
       "description": "Qwen3-8B Q4_K_M, thinking off (GO-LIVE 3.14, pinned 2026-11-28)",
       "license": "apache-2.0",
@@ -50,6 +53,7 @@
       "size_class": "13b",
       "min_ram_gb": 16,
       "suggested_price_atoms_per_1k": 200000,
+      "work_weight": 4,
       "gguf_sha256": null,
       "description": "Generic 13B Q4 class"
     },
@@ -58,6 +62,7 @@
       "size_class": "32b",
       "min_ram_gb": 24,
       "suggested_price_atoms_per_1k": 400000,
+      "work_weight": 6,
       "gguf_sha256": null,
       "description": "32B Q4_K_M class \u2014 pipeline-sharded across nodes, frontier holds the canonical copy",
       "sharding": "pipeline_v2",
@@ -75,6 +80,7 @@
       "size_class": "72b",
       "min_ram_gb": 52,
       "suggested_price_atoms_per_1k": 800000,
+      "work_weight": 8,
       "gguf_sha256": null,
       "description": "72B Q4_K_M class \u2014 pipeline-sharded across nodes, frontier holds the canonical copy",
       "sharding": "pipeline_v2",
@@ -85,6 +91,25 @@
         "kv_gb_per_layer": 0.017,
         "replicas": 2,
         "manifest_root": null
+      }
+    },
+    {
+      "model_id": "gpt-oss-120b",
+      "size_class": "120b",
+      "min_ram_gb": 72,
+      "suggested_price_atoms_per_1k": 1000000,
+      "work_weight": 11,
+      "gguf_sha256": "582bd40f6886200101f4c4ed9f25f3fe80cc14c86e9e2b37746cd8904a0c622d",
+      "description": "gpt-oss-120b MXFP4 (OpenAI, mixture of experts, ~5B active), reasoning low (pinned 2026-11-29)",
+      "license": "apache-2.0",
+      "harmony": true,
+      "reasoning_effort": "low",
+      "reasoning_budget": 512,
+      "download": {
+        "repo": "ggml-org/gpt-oss-120b-GGUF",
+        "file": "gpt-oss-120b-MXFP4.gguf",
+        "revision": "f59990363fbbb67f01bce03e5e7bf0929e3e320b",
+        "size_bytes": 63387346208
       }
     }
   ]

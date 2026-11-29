@@ -34,6 +34,11 @@ class ChatCompletionRequest(BaseModel):
     # Capacity market: user budget (optional). Matcher picks cheapest sufficient miner.
     max_price_atoms: int | None = None
     max_price_coins: float | None = None
+    # Jump the queue (ROADMAP 4.11): extra paid on top of the price and burned
+    # in full. When a miner has jobs waiting, the highest priority goes first.
+    # It doesn't change work units, so it can't move block rewards.
+    priority_atoms: int = Field(default=0, ge=0)
+    priority_coins: float | None = Field(default=None, ge=0)
 
 
 class InferenceJob(BaseModel):
@@ -46,6 +51,11 @@ class InferenceJob(BaseModel):
     escrow_atoms: int = 0
     requester: str = "gateway"
     status: JobStatus = JobStatus.PENDING
+    # Work units per output token, set by the gateway from the registry
+    # (GO-LIVE 3.8). Not part of the commitment; miners ignore it.
+    work_weight: int = 1
+    # Extra burned to jump the queue (ROADMAP 4.11); included in escrow_atoms.
+    priority_atoms: int = 0
 
     def commitment(self) -> str:
         payload = {

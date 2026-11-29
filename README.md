@@ -57,7 +57,7 @@ Add any of these to the `docker run` command as `-e NAME=value`. Threads, batch 
 
 | Setting | Default | What it does |
 |---|---|---|
-| `MODEL_ID` | tinyllama-1.1b-q4 | Set to `pouw-cpu-8b` to serve Qwen3-8B, the network's paid model: needs 10 GB free RAM and a 5 GB download, and is priced higher per token |
+| `MODEL_ID` | tinyllama-1.1b-q4 | Set to `pouw-cpu-8b` to serve Qwen3-8B: needs 10 GB free RAM and a 5 GB download, and earns 3× per token. Or `gpt-oss-120b`: needs ~70 GB free RAM and a 63 GB download, and earns 11× per token |
 | `N_PARALLEL` | 4 | Requests answered at the same time. More uses more RAM and earns more when the network is busy |
 | `N_THREADS` | all cores | CPU threads to use. Lower it to leave room for other work |
 | `PRICE_ATOMS_PER_1K` | 25000 | Your asking price per 1,000 tokens. The cheapest miner gets the request |

@@ -39,6 +39,24 @@ def strip_thinking(text: str) -> str:
     return _THINK_RE.sub("", text).strip()
 
 
+# gpt-oss speaks the "harmony" format: an analysis channel (its reasoning),
+# then the answer on the final channel. Only the final channel is the answer.
+_HARMONY_FINAL = "<|channel|>final<|message|>"
+_HARMONY_ENDS = ("<|return|>", "<|end|>", "<|start|>", "<|call|>")
+
+
+def harmony_final(text: str) -> str:
+    """The final-channel answer from harmony output; "" if the model never got
+    to one (it spent its whole budget reasoning)."""
+    i = text.rfind(_HARMONY_FINAL)
+    if i < 0:
+        return "" if "<|channel|>" in text else text.strip()
+    out = text[i + len(_HARMONY_FINAL):]
+    for end in _HARMONY_ENDS:
+        out = out.split(end, 1)[0]
+    return out.strip()
+
+
 def registry_flags(model_id: str) -> dict[str, Any]:
     """The registry entry for model_id ({} if unknown or unreadable)."""
     path = Path(os.getenv("MODEL_REGISTRY") or _REGISTRY)
@@ -105,7 +123,13 @@ class MinerWorker:
         self.n_parallel = max(1, int(os.getenv("N_PARALLEL") or 4))
         self._engine: Any = None
         self._chat_formatter: Any = None
-        self.disable_thinking = bool(registry_flags(self.model_id).get("disable_thinking"))
+        flags = registry_flags(self.model_id)
+        self.disable_thinking = bool(flags.get("disable_thinking"))
+        # Harmony models (gpt-oss): reasoning effort written into the prompt, and
+        # extra tokens for the hidden analysis so it doesn't eat the answer's budget.
+        self.harmony = bool(flags.get("harmony"))
+        self.reasoning_effort = str(flags.get("reasoning_effort") or "")
+        self.reasoning_budget = int(flags.get("reasoning_budget") or 0)
 
         if self.model_path:
             self._load_llama(self.model_path)
@@ -253,14 +277,32 @@ class MinerWorker:
             res = self._chat_formatter(messages=chat_messages(job.prompt))
             stop = res.stop if isinstance(res.stop, list) else ([res.stop] if res.stop else [])
             prompt = res.prompt + (EMPTY_THINK if self.disable_thinking else "")
+            if self.reasoning_effort:
+                # The gpt-oss template writes its default effort into the system message.
+                prompt = prompt.replace("Reasoning: medium", f"Reasoning: {self.reasoning_effort}", 1)
             tokens = llm.tokenize(prompt.encode("utf-8"), add_bos=not res.added_special, special=True)
         else:
             stop = ["\nuser:", "\nsystem:"]
             tokens = llm.tokenize(self._format_prompt(job).encode("utf-8"), add_bos=True)
-        text, n = self._engine.submit(tokens, job.max_tokens, temperature=job.temperature, stop=stop)
+        budget = job.max_tokens + (self.reasoning_budget if self.harmony else 0)
+        text, n = self._engine.submit(tokens, budget, temperature=job.temperature, stop=stop)
+        if self.harmony:
+            return self._harmony_answer(text, job.max_tokens)
         return self._clean(text), max(1, n)
 
+    def _harmony_answer(self, text: str, max_tokens: int) -> tuple[str, int]:
+        """The final answer, capped at the tokens the job asked for. The hidden
+        analysis is the miner's cost: it isn't returned or counted."""
+        answer = harmony_final(text)
+        toks = self._llm.tokenize(answer.encode("utf-8"), add_bos=False, special=False) if answer else []
+        if len(toks) > max_tokens:
+            toks = toks[:max_tokens]
+            answer = self._llm.detokenize(toks).decode("utf-8", errors="ignore").strip()
+        return answer, max(1, len(toks))
+
     def _clean(self, text: str) -> str:
+        if self.harmony:
+            return harmony_final(text)
         return strip_thinking(text) if self.disable_thinking else text.strip()
 
     def run_job(self, job: InferenceJob) -> JobResult:

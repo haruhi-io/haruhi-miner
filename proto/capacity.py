@@ -20,6 +20,9 @@ class ModelInfo(BaseModel):
     # Where miners fetch the GGUF: {"repo": HF repo, "file": name, "size_bytes": n}.
     # gguf_sha256 pins the exact file; a mismatch is deleted and refused.
     download: dict[str, Any] | None = None
+    # Work units per output token (GO-LIVE 3.8): a bigger model's token costs
+    # and earns more. Rule: round(sqrt(total parameters in billions)), min 1.
+    work_weight: int = Field(default=1, ge=1)
 
 
 class ModelOffer(BaseModel):
@@ -70,6 +73,7 @@ class Quote(BaseModel):
     reason: str = ""
     requested_model: str = ""  # what the user asked for (e.g. "pouw-auto")
     error: str = ""  # unknown_model | no_capacity | over_budget
+    work_weight: int = 1  # the model's work units per output token
 
 
 class QuoteRequest(BaseModel):

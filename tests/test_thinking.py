@@ -7,7 +7,7 @@ import unittest
 from pathlib import Path
 from types import SimpleNamespace
 
-from miner.worker import EMPTY_THINK, MinerWorker, registry_flags, strip_thinking
+from miner.worker import EMPTY_THINK, MinerWorker, harmony_final, registry_flags, strip_thinking
 from proto.schemas import InferenceJob
 
 REGISTRY = Path(__file__).resolve().parents[1] / "config" / "model_registry.json"
@@ -74,6 +74,66 @@ class BatchedPromptTests(unittest.TestCase):
         self.assertTrue(prompt.endswith("assistant\n"))
         self.assertNotIn("<think>", prompt)
         self.assertEqual(text, "Hello!")
+
+
+HARMONY_REPLY = ("<|channel|>analysis<|message|>User wants a greeting. Keep it short.<|end|>"
+                 "<|start|>assistant<|channel|>final<|message|>Hello there, friend!<|return|>")
+
+
+class _WordLLM:
+    """Tokenizer stand-in: one token per word."""
+
+    def tokenize(self, b, add_bos, special=False):
+        return b.decode().split()
+
+    def detokenize(self, toks):
+        return " ".join(toks).encode()
+
+
+class HarmonyTests(unittest.TestCase):
+    def test_final_channel_only(self) -> None:
+        self.assertEqual(harmony_final(HARMONY_REPLY), "Hello there, friend!")
+        # Budget ran out while still reasoning: no answer at all, never the analysis.
+        self.assertEqual(harmony_final("<|channel|>analysis<|message|>Thinking about"), "")
+        self.assertEqual(harmony_final("Plain answer."), "Plain answer.")
+
+    def test_registry_pin(self) -> None:
+        m = registry_flags("gpt-oss-120b")
+        self.assertTrue(m["harmony"])
+        self.assertEqual(m["reasoning_effort"], "low")
+        self.assertEqual(m["work_weight"], 11)  # round(sqrt(117))
+        self.assertEqual(len(m["gguf_sha256"]), 64)
+        self.assertEqual(len(m["download"]["revision"]), 40)
+
+    def run_job(self, reply: str, max_tokens: int = 16):
+        w = MinerWorker(model_id="gpt-oss-120b", model_path="", require_gguf=False)
+        w._llm = _WordLLM()
+        w._chat_formatter = lambda messages: SimpleNamespace(
+            prompt="<|start|>system<|message|>Reasoning: medium\n\n<|end|><|start|>user<|message|>hi<|end|>"
+                   "<|start|>assistant", stop=None, added_special=True)
+        engine = SimpleNamespace(seen={})
+
+        def submit(tokens, budget, temperature, stop):
+            engine.seen.update(prompt=" ".join(tokens), budget=budget)
+            return reply, 40
+
+        engine.submit = submit
+        w._engine = engine
+        text, n = w._run_llama_batched(InferenceJob(job_id="j", prompt="hi", max_tokens=max_tokens,
+                                                    model_id="gpt-oss-120b"))
+        return engine.seen, text, n
+
+    def test_low_effort_extra_budget_and_counted_answer(self) -> None:
+        seen, text, n = self.run_job(HARMONY_REPLY)
+        self.assertIn("Reasoning: low", seen["prompt"])
+        self.assertNotIn("Reasoning: medium", seen["prompt"])
+        self.assertEqual(seen["budget"], 16 + 512)  # the analysis gets its own room
+        self.assertEqual(text, "Hello there, friend!")
+        self.assertEqual(n, 3)  # only the answer's tokens count, not the 40 generated
+
+    def test_answer_capped_at_max_tokens(self) -> None:
+        _, text, n = self.run_job(HARMONY_REPLY, max_tokens=2)
+        self.assertEqual((text, n), ("Hello there,", 2))
 
 
 if __name__ == "__main__":
