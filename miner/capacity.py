@@ -95,6 +95,7 @@ def build_capacity_offer(
         miner_id=miner_id,
         endpoint=ep,
         ram_gb=ram_gb,
+        vram_gb=float(os.getenv("VRAM_GB") or 0) if int(os.getenv("N_GPU_LAYERS") or 0) else 0.0,
         models=models,
         price_atoms_per_1k_tokens=price,
         updated_at=time.time(),

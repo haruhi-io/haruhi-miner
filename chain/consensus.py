@@ -65,7 +65,7 @@ class PouwBlockValidator:
         if block.coinbase_atoms != expected:
             errors.append(f"coinbase_atoms {block.coinbase_atoms} != emission {expected}")
 
-        if len(c.validator_ids) < 3:
+        if len(c.validator_ids) < 2:  # two thirds of the smallest committee (3)
             errors.append("validator committee too small")
 
         vote_ids = {v.validator_id for v in attestation.votes}

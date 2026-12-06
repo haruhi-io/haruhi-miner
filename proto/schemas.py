@@ -21,24 +21,52 @@ class JobStatus(str, Enum):
 
 
 class ChatMessage(BaseModel):
-    role: str
-    content: str
+    role: str = Field(description="`system`, `user` or `assistant`.")
+    content: str = Field(description="The message text.")
+
+
+def prompt_from_messages(messages: list[ChatMessage]) -> str:
+    """The prompt a job commits to. Self-pay wallets rebuild it to check what they sign."""
+    return "\n".join(f"{m.role}: {m.content}" for m in messages)
+
+
+_CHAT_EXAMPLE = {
+    "model": "pouw-cpu-8b",
+    "messages": [{"role": "user", "content": "What is proof of useful work?"}],
+    "max_tokens": 64,
+    "max_price_coins": 1,
+}
 
 
 class ChatCompletionRequest(BaseModel):
-    model: str | None = None  # None -> gateway DEFAULT_MODEL; "pouw-auto" -> largest live within budget
-    messages: list[ChatMessage]
-    temperature: float = 0.7
-    max_tokens: int = 256
-    stream: bool = False
+    model_config = {"json_schema_extra": {"examples": [_CHAT_EXAMPLE]}}
+
+    # None -> gateway DEFAULT_MODEL; "pouw-auto" -> largest live within budget
+    model: str | None = Field(
+        default=None,
+        description="A model id from `GET /v1/models`. Omit it for the gateway's default model; "
+        "`pouw-auto` picks the largest model live right now that fits your budget.",
+    )
+    messages: list[ChatMessage] = Field(description="The conversation so far, oldest first.")
+    temperature: float = Field(default=0.7, ge=0, le=2, description="Sampling temperature, 0 to 2.")
+    max_tokens: int = Field(
+        default=256, ge=1, le=4096, description="Most output tokens to generate. The price is for this many."
+    )
+    stream: bool = Field(default=False, description="Not supported yet; answers come back whole.")
     # Capacity market: user budget (optional). Matcher picks cheapest sufficient miner.
-    max_price_atoms: int | None = None
-    max_price_coins: float | None = None
+    max_price_atoms: int | None = Field(
+        default=None, description="Budget in atoms (1 HRH = 100,000,000 atoms). Refused with 402 if the job costs more."
+    )
+    max_price_coins: float | None = Field(default=None, description="The same budget in HRH.")
     # Jump the queue (ROADMAP 4.11): extra paid on top of the price and burned
     # in full. When a miner has jobs waiting, the highest priority goes first.
     # It doesn't change work units, so it can't move block rewards.
-    priority_atoms: int = Field(default=0, ge=0)
-    priority_coins: float | None = Field(default=None, ge=0)
+    priority_atoms: int = Field(
+        default=0, ge=0,
+        description="Extra atoms paid on top and burned in full. When a miner has jobs waiting, "
+        "the highest priority goes first.",
+    )
+    priority_coins: float | None = Field(default=None, ge=0, description="The same priority in HRH.")
 
 
 class InferenceJob(BaseModel):
@@ -56,17 +84,73 @@ class InferenceJob(BaseModel):
     work_weight: int = 1
     # Extra burned to jump the queue (ROADMAP 4.11); included in escrow_atoms.
     priority_atoms: int = 0
+    # Sealed prompt (proto/sealing.py): `prompt` stays empty, the gateway
+    # relays ciphertext, and the commitment covers prompt_sha256 instead.
+    prompt_sha256: str = ""
+    sealed_prompt: str = ""  # ChaCha20-Poly1305 ciphertext under a fresh key K
+    prompt_key: str = ""  # K sealed to the miner's encryption key
+    # The chain-drawn committee the miner seals K to after answering:
+    # [{validator_id, validator_pubkey, enc_pubkey, enc_sig}]
+    committee: list[dict[str, Any]] = Field(default_factory=list)
+    # The block whose hash draws this job's validators (chain/committee.py).
+    # Part of the commitment, so the draw is fixed when the job is made.
+    seed_height: int = -1
+    # Sampling seed, chosen by the gateway and part of the commitment: with it
+    # the miner samples by the public rule and records a logit trace
+    # (proto/trace.py), so its work can be spot-checked. -1 = untraced.
+    sample_seed: int = -1
+    # A reveal request, not a job to run: the miner answers with the trace
+    # leaves of `reveal_job_id` at `reveal_positions` (in the result's metrics).
+    reveal_job_id: str = ""
+    reveal_positions: list[int] = Field(default_factory=list)
 
     def commitment(self) -> str:
-        payload = {
-            "job_id": self.job_id,
+        """Hash of the job. With a seed block: hash(inner commitment, seed
+        height), which the chain can recompute (proto/signing.py bind_seed)."""
+        inner = self.inner_commitment()
+        if self.seed_height < 0:
+            return inner
+        from proto.signing import bind_seed
+
+        return bind_seed(inner, self.seed_height)
+
+    def inner_commitment(self) -> str:
+        """Over the prompt's hash and the public parameters, so the chain can
+        recompute it from a spot-check reveal without seeing the prompt."""
+        return job_inner_commitment(
+            job_id=self.job_id, model_id=self.model_id,
+            prompt_sha256=self.prompt_sha256 or hashlib.sha256(self.prompt.encode("utf-8")).hexdigest(),
+            temperature=self.temperature, max_tokens=self.max_tokens, sample_seed=self.sample_seed,
+        )
+
+    def public_params(self) -> dict[str, Any]:
+        """Everything in the commitment but the prompt itself."""
+        return {
             "model_id": self.model_id,
-            "prompt": self.prompt,
-            "temperature": self.temperature,
-            "max_tokens": self.max_tokens,
+            "prompt_sha256": self.prompt_sha256 or hashlib.sha256(self.prompt.encode("utf-8")).hexdigest(),
+            "temperature": self.temperature, "max_tokens": self.max_tokens, "sample_seed": self.sample_seed,
         }
-        raw = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()
-        return hashlib.sha256(raw).hexdigest()
+
+    def opened(self, prompt: str) -> "InferenceJob":
+        """A copy holding the decrypted prompt, for running or judging it.
+        Raises ValueError unless it is the prompt the job committed to."""
+        from proto.sealing import prompt_sha256
+
+        if prompt_sha256(prompt) != self.prompt_sha256:
+            raise ValueError("decrypted prompt does not match the job's prompt_sha256")
+        return self.model_copy(update={"prompt": prompt})
+
+
+def job_inner_commitment(*, job_id: str, model_id: str, prompt_sha256: str, temperature: float,
+                         max_tokens: int, sample_seed: int = -1) -> str:
+    payload: dict[str, Any] = {
+        "job_id": job_id, "model_id": model_id, "prompt_sha256": prompt_sha256,
+        "temperature": float(temperature), "max_tokens": int(max_tokens),
+    }
+    if sample_seed >= 0:
+        payload["sample_seed"] = int(sample_seed)
+    raw = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()
+    return hashlib.sha256(raw).hexdigest()
 
 
 class JobResult(BaseModel):
@@ -80,6 +164,20 @@ class JobResult(BaseModel):
     metrics: dict[str, Any] = Field(default_factory=dict)
     created_at: float = Field(default_factory=time.time)
     payout_address: str = ""  # the miner's own haruhi1 address
+    # Signed receipt (proto/signing.py): the miner's node key over the job,
+    # the answer's hash, the token count and the payout address.
+    job_commitment: str = ""
+    miner_pubkey: str = ""
+    miner_sig: str = ""
+    # Sealed prompts: the prompt key K sealed to each validator (by address).
+    sealed_keys: dict[str, str] = Field(default_factory=dict)
+    # Commitment to the logit trace (proto/trace.py), signed in the receipt.
+    trace_root: str = ""
+    trace_len: int = 0
+    # The payout address's own signature authorising this node key to mine for
+    # it (proto/signing.py miner_auth_message).
+    payout_pubkey: str = ""
+    payout_sig: str = ""
 
     @staticmethod
     def hash_output(text: str) -> str:
@@ -110,6 +208,33 @@ class JobResult(BaseModel):
             payout_address=payout_address,
         )
 
+    def receipt_message(self) -> bytes:
+        from proto.signing import result_message
+
+        return result_message(
+            job_id=self.job_id, job_commitment=self.job_commitment, model_id=self.model_id,
+            output_hash=self.output_hash, tokens_generated=self.tokens_generated,
+            payout_address=self.payout_address, trace_root=self.trace_root, trace_len=self.trace_len,
+        )
+
+    def sign(self, key: Any, job_commitment: str) -> "JobResult":
+        """Sign as the miner (key: its node identity). Returns self."""
+        from proto.signing import miner_id_of, sign_with
+
+        self.job_commitment = job_commitment
+        self.miner_pubkey, self.miner_sig = sign_with(key, self.receipt_message())
+        self.miner_id = miner_id_of(self.miner_pubkey)
+        return self
+
+    def receipt_ok(self) -> bool:
+        from proto.signing import miner_id_of, verify
+
+        return (
+            self.output_hash == self.hash_output(self.output_text)
+            and self.miner_id == miner_id_of(self.miner_pubkey)
+            and verify(self.miner_pubkey, self.receipt_message(), self.miner_sig)
+        )
+
 
 class ValidatorVote(BaseModel):
     job_id: str
@@ -119,6 +244,56 @@ class ValidatorVote(BaseModel):
     reason: str = ""
     embedding_sim: float | None = None
     created_at: float = Field(default_factory=time.time)
+    # Signed vote (proto/signing.py): the validator's wallet key over the job,
+    # the answer's hash and the verdict. validator_id is then its address.
+    job_commitment: str = ""
+    output_hash: str = ""
+    seed_height: int = -1
+    validator_pubkey: str = ""
+    signature: str = ""
+    # Set on an audit vote (a dispute): who gets the disputer's share.
+    audit_beneficiary: str = ""
+    # Set on a spot-check vote: `accept` then means "the trace matches the model".
+    spot_positions: list[int] = Field(default_factory=list)
+    trace_root: str = ""
+    miner_pubkey: str = ""
+
+    def vote_message(self) -> bytes:
+        from proto.signing import audit_message, spot_message, vote_message
+
+        if self.spot_positions:
+            return spot_message(job_id=self.job_id, job_commitment=self.job_commitment,
+                                output_hash=self.output_hash, trace_root=self.trace_root,
+                                positions=self.spot_positions, match=self.accept,
+                                beneficiary=self.audit_beneficiary, miner_pubkey=self.miner_pubkey)
+        if self.audit_beneficiary:
+            return audit_message(job_id=self.job_id, job_commitment=self.job_commitment,
+                                 output_hash=self.output_hash, accept=self.accept,
+                                 beneficiary=self.audit_beneficiary)
+        return vote_message(job_id=self.job_id, job_commitment=self.job_commitment,
+                            output_hash=self.output_hash, accept=self.accept, seed_height=self.seed_height)
+
+    def sign(self, keypair: Any, job_commitment: str, output_hash: str, seed_height: int = -1,
+             audit_beneficiary: str = "", spot_positions: list[int] | None = None, trace_root: str = "",
+             miner_pubkey: str = "") -> "ValidatorVote":
+        from proto.signing import sign_with, validator_address
+
+        self.job_commitment, self.output_hash = job_commitment, output_hash
+        self.seed_height, self.audit_beneficiary = int(seed_height), audit_beneficiary
+        self.spot_positions = [int(p) for p in spot_positions or []]
+        self.trace_root, self.miner_pubkey = trace_root, miner_pubkey
+        self.validator_pubkey, self.signature = sign_with(keypair, self.vote_message())
+        self.validator_id = validator_address(self.validator_pubkey)
+        return self
+
+    def signature_ok(self) -> bool:
+        from proto.signing import validator_address, verify
+
+        try:
+            addr = validator_address(self.validator_pubkey)
+        except ValueError:
+            return False
+        return self.validator_id == addr and verify(self.validator_pubkey, self.vote_message(), self.signature)
 
 
 class Attestation(BaseModel):
@@ -132,6 +307,19 @@ class Attestation(BaseModel):
     # Bound into work_root: who gets paid and how much work it counts as.
     payout_address: str = ""
     work_units: int = 0
+    # Proof the chain checks itself once signed work is active (GO-LIVE 3.1):
+    # the miner's signed receipt and the block whose hash drew the committee.
+    job_commitment: str = ""
+    job_inner: str = ""  # the commitment without its seed height (bind_seed)
+    trace_root: str = ""  # the miner's logit trace commitment (proto/trace.py)
+    trace_len: int = 0
+    payout_pubkey: str = ""  # the payout address authorising the miner key
+    payout_sig: str = ""
+    model_id: str = ""
+    tokens_generated: int = 0
+    miner_pubkey: str = ""
+    miner_sig: str = ""
+    seed_height: int = -1
 
     def work_root(self) -> str:
         return work_root_of(

@@ -13,6 +13,9 @@ services:
     environment:
       GATEWAY_URL: ${GATEWAY_URL:-https://gateway.haruhi.io}
       MINER_ADDRESS: ${MINER_ADDRESS:-}
+      # With your own MINER_ADDRESS: its key must authorise this miner's node key
+      # (`python -m wallet authorize-miner --node-key <printed at start>` where the key is).
+      MINER_AUTH: ${MINER_AUTH:-}
       MODEL_ID: ${MODEL_ID:-tinyllama-1.1b-q4}
       N_PARALLEL: ${N_PARALLEL:-4}
       N_THREADS: ${N_THREADS:-}

@@ -1,4 +1,4 @@
-"""CLI: python -m wallet create|restore|seed|address|balance|list|send|history"""
+"""CLI: python -m wallet create|restore|seed|address|balance|list|send|pay|dispute|bond|unbond|history"""
 
 from __future__ import annotations
 
@@ -152,6 +152,118 @@ def cmd_send(args: argparse.Namespace) -> None:
         print(json.dumps(resp.json(), indent=2))
 
 
+def cmd_pay(args: argparse.Namespace) -> None:
+    """Ask a model something and pay the miner from this wallet (self-pay)."""
+    from wallet.selfpay import GatewayError, SelfPayRefused, pay_and_run
+
+    store = _store(args.wallet)
+    acct = store.get(label=args.label)
+    gateways = [g.strip().rstrip("/") for g in
+                (args.gateway or os.getenv("GATEWAY_URL", "https://gateway.haruhi.io")).split(",") if g.strip()]
+    chain_url = args.chain or os.getenv("CHAIN_URL")
+    if not chain_url:
+        chain_url = gateways[0] + "/chain"
+        print("[note] checking against the gateway's own view of the chain; pass --chain <a node you "
+              "trust> so the gateway can't choose what this wallet sees", file=sys.stderr)
+    prompt = args.prompt if args.prompt != "-" else sys.stdin.read()
+    if args.max_coins is None and args.yes:
+        raise SystemExit("--yes needs --max-coins: the most you agree to pay without being asked")
+    max_atoms = int(round(args.max_coins * ATOMS_PER_COIN)) if args.max_coins is not None else 10**18
+
+    def confirm(prepared: dict) -> bool:
+        price = prepared["price"]
+        print(
+            f"{prepared['job']['model_id']} on miner {prepared['miner_id']}: "
+            f"{price['total_atoms'] / ATOMS_PER_COIN:.8f} HRH "
+            f"({price['to_miner_atoms'] / ATOMS_PER_COIN:.8f} to the miner, "
+            f"{price['burn_atoms'] / ATOMS_PER_COIN:.8f} burned). "
+            f"Paid only if the answer passes validation.",
+            file=sys.stderr,
+        )
+        if args.yes:
+            return True
+        return input("Pay? [y/N] ").strip().lower() in ("y", "yes")
+
+    try:
+        out = pay_and_run(
+            gateways,
+            chain_url=chain_url,
+            keypair=store.keypair(args.label),
+            address=acct.address,
+            messages=[{"role": "user", "content": prompt}],
+            model=args.model,
+            max_tokens=args.max_tokens,
+            max_atoms=max_atoms,
+            confirm=confirm,
+            seal=args.seal,
+            pick_miner=True if args.pick_miner else None,
+        )
+    except (GatewayError, SelfPayRefused) as exc:
+        raise SystemExit(str(exc)) from exc
+    if args.save:
+        Path(args.save).write_text(json.dumps(out["pouw"]["record"], indent=2), encoding="utf-8")
+    if args.json:
+        print(json.dumps(out, indent=2))
+        return
+    print(out["choices"][0]["message"]["content"])
+    p = out.get("pouw", {})
+    for problem in (p.get("verified") or {}).get("problems", []):
+        print(f"[warning] {problem}", file=sys.stderr)
+    print(f"\n[paid {p.get('charged_atoms', 0) / ATOMS_PER_COIN:.8f} HRH, payment {p.get('payment_txid', '')}]",
+          file=sys.stderr)
+
+
+def cmd_dispute(args: argparse.Namespace) -> None:
+    """Ask an audit panel to re-judge an answer saved with `pay --save`."""
+    from wallet.selfpay import GatewayError, SelfPayRefused, dispute
+
+    store = _store(args.wallet)
+    record = json.loads(Path(args.record).read_text(encoding="utf-8"))
+    gateway = (args.gateway or record.get("gateway") or os.getenv("GATEWAY_URL", "")).rstrip("/")
+    chain_url = args.chain or os.getenv("CHAIN_URL") or gateway + "/chain"
+    try:
+        out = dispute(gateway, chain_url, record, store.get(label=args.label).address)
+    except (GatewayError, SelfPayRefused) as exc:
+        raise SystemExit(str(exc)) from exc
+    print(json.dumps(out, indent=2))
+
+
+def cmd_bond(args: argparse.Namespace) -> None:
+    """Lock (bond) or start withdrawing (unbond) a validator deposit, or show it."""
+    from wallet.bond import build_signed_bond
+
+    store = _store(args.wallet)
+    acct = store.get(label=args.label)
+    chain = (args.chain or os.getenv("CHAIN_URL", "http://127.0.0.1:8332")).rstrip("/")
+    with httpx.Client(timeout=10.0) as client:
+        if args.coins is None:
+            resp = client.get(f"{chain}/bond/{acct.address}")
+            resp.raise_for_status()
+            print(json.dumps(resp.json(), indent=2))
+            return
+        nonce = int(client.get(f"{chain}/wallet/nonce/{acct.address}").json()["next_nonce"])
+        tx = build_signed_bond(
+            keypair=store.keypair(args.label), from_address=acct.address, kind=args.cmd,
+            atoms=int(round(args.coins * ATOMS_PER_COIN)), nonce=nonce, fee_atoms=args.fee_atoms,
+        )
+        resp = client.post(f"{chain}/bond/send", json=tx.model_dump())
+        if resp.status_code >= 400:
+            raise SystemExit(resp.text)
+        print(json.dumps(resp.json(), indent=2))
+
+
+def cmd_authorize_miner(args: argparse.Namespace) -> None:
+    """Let a miner's node key mine for this address (needed when the miner
+    doesn't hold the address's key). Prints the value for its MINER_AUTH."""
+    from proto.signing import miner_auth_message, sign_with
+
+    store = _store(args.wallet)
+    acct = store.get(label=args.label)
+    pub, sig = sign_with(store.keypair(args.label), miner_auth_message(args.node_key, acct.address))
+    print(f"MINER_ADDRESS={acct.address}")
+    print(f"MINER_AUTH={pub}:{sig}")
+
+
 def cmd_history(args: argparse.Namespace) -> None:
     store = _store(args.wallet)
     address = args.address or store.get(label=args.label).address
@@ -173,7 +285,8 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--wallet", help="Path to wallet.json")
     sub = parser.add_subparsers(dest="cmd", required=True)
 
-    p_create = sub.add_parser("create", help="Create a new account (makes a seed phrase the first time)")
+    p_create = sub.add_parser("create", help="Create a new post-quantum (Ed25519 + ML-DSA-65) account "
+                              "(makes a seed phrase the first time)")
     _add_wallet_path(p_create)
     p_create.add_argument("--label", default="default")
     p_create.set_defaults(func=cmd_create)
@@ -220,6 +333,53 @@ def main(argv: list[str] | None = None) -> None:
                         help=f"default {DEFAULT_FEE_ATOMS}, the chain's minimum")
     p_send.add_argument("--chain", help="Chain node base URL")
     p_send.set_defaults(func=cmd_send)
+
+    p_pay = sub.add_parser("pay", help="Ask a model something, paying the miner from this wallet")
+    _add_wallet_path(p_pay)
+    p_pay.add_argument("prompt", help="What to ask ('-' reads it from stdin)")
+    p_pay.add_argument("--label", default="default", help="Paying account label")
+    p_pay.add_argument("--gateway", help="Gateway URL, or several comma-separated to fall back on "
+                       "(default $GATEWAY_URL or https://gateway.haruhi.io)")
+    p_pay.add_argument("--chain", help="Chain URL to check the answer's validators against "
+                       "(default $CHAIN_URL or <gateway>/chain)")
+    p_pay.add_argument("--model", help="Model id (default: the gateway's default; pouw-auto = largest within budget)")
+    p_pay.add_argument("--max-tokens", type=int, default=256, dest="max_tokens")
+    p_pay.add_argument("--max-coins", type=float, dest="max_coins",
+                       help="Most HRH to pay; the wallet refuses to sign above it")
+    p_pay.add_argument("--yes", action="store_true", help="Don't ask before paying (needs --max-coins)")
+    p_pay.add_argument("--json", action="store_true", help="Print the whole response")
+    p_pay.add_argument("--seal", action="store_true",
+                       help="Encrypt the prompt so only the miner and its validators can read it "
+                       "(the wallet then also picks the miner)")
+    p_pay.add_argument("--pick-miner", action="store_true", dest="pick_miner",
+                       help="Let this wallet, not the gateway, choose the miner (by work on chain)")
+    p_pay.add_argument("--save", help="Write the job and answer to this file, to `dispute` later")
+    p_pay.set_defaults(func=cmd_pay)
+
+    p_disp = sub.add_parser("dispute", help="Have an audit panel re-judge an answer saved with pay --save")
+    _add_wallet_path(p_disp)
+    p_disp.add_argument("record", help="File written by `pay --save`")
+    p_disp.add_argument("--label", default="default", help="Account that receives half of any slash")
+    p_disp.add_argument("--gateway", help="Gateway URL (default: the one the job went through)")
+    p_disp.add_argument("--chain", help="Chain URL (default $CHAIN_URL or <gateway>/chain)")
+    p_disp.set_defaults(func=cmd_dispute)
+
+    for name, text in (("bond", "Lock coins as a validator deposit"),
+                       ("unbond", "Start withdrawing a validator deposit (returns after the waiting period)")):
+        p_bond = sub.add_parser(name, help=text + "; without --coins, show the deposit")
+        _add_wallet_path(p_bond)
+        p_bond.add_argument("--label", default="default")
+        p_bond.add_argument("--coins", type=float, help="Amount in coins")
+        p_bond.add_argument("--fee-atoms", type=int, default=DEFAULT_FEE_ATOMS, dest="fee_atoms")
+        p_bond.add_argument("--chain", help="Chain node base URL")
+        p_bond.set_defaults(func=cmd_bond)
+
+    p_auth = sub.add_parser("authorize-miner", help="Authorise a miner's node key to mine for this address")
+    _add_wallet_path(p_auth)
+    p_auth.add_argument("--label", default="default")
+    p_auth.add_argument("--node-key", required=True, dest="node_key",
+                        help="The miner's node key (3,904 hex; it is in the miner's node.json as node_id)")
+    p_auth.set_defaults(func=cmd_authorize_miner)
 
     p_hist = sub.add_parser("history", help="Show transfer history")
     _add_wallet_path(p_hist)

@@ -20,6 +20,11 @@ chunks alongside them).
 
 Thread safety: only the engine thread touches the llama.cpp context.
 Callers block on `submit()` from any thread.
+
+Traced jobs (`generate(..., job_seed=...)`) are sampled by the public rule in
+proto/trace.py and record the top logits at every position, so the work can
+be spot-checked. `logits_after(tokens)` returns the model's logits after a
+token sequence: what a checker compares a miner's revealed numbers with.
 """
 
 from __future__ import annotations
@@ -31,6 +36,9 @@ import threading
 from dataclasses import dataclass, field
 
 import llama_cpp as L
+import numpy as np
+
+from proto.trace import TOP_K, Trace, pick_token
 
 
 class EngineClosed(RuntimeError):
@@ -53,6 +61,13 @@ class _Req:
     fed: int = 0  # prompt tokens already decoded
     sampler: object = None
     logit_idx: int = -1  # this step's output index in the batch, or -1
+    job_seed: int | None = None  # set: sample by the traced rule (proto/trace.py)
+    trace: Trace | None = None
+    probe: bool = False  # just return the logits after `tokens` (+ `forced`)
+    forced: list[int] = field(default_factory=list)  # probe: tokens fed one per step, as when generated
+    capture_at: set = field(default_factory=set)  # probe: also keep the logits at these positions
+    captured: dict = field(default_factory=dict)
+    logits: object = None
 
 
 class BatchEngine:
@@ -63,6 +78,7 @@ class BatchEngine:
         n_ctx_per_seq: int = 2048,
         n_batch: int = 512,
         n_threads: int | None = None,
+        n_threads_batch: int | None = None,
     ) -> None:
         self.llm = llm
         self.n_parallel = n_parallel
@@ -74,13 +90,18 @@ class BatchEngine:
         p.n_ubatch = min(n_batch, 512)
         p.n_seq_max = n_parallel
         p.kv_unified = False  # each sequence gets its own n_ctx_per_seq
+        # Generation is limited by memory speed, reading the prompt by compute,
+        # so the two can use different thread counts (n_threads_batch: prompt).
         if n_threads:
             p.n_threads = p.n_threads_batch = n_threads
+        if n_threads_batch:
+            p.n_threads_batch = n_threads_batch
         self.ctx = L.llama_init_from_model(llm.model, p)
         if not self.ctx:
             raise RuntimeError("could not create batched llama.cpp context")
         self.mem = L.llama_get_memory(self.ctx)
         self.vocab = L.llama_model_get_vocab(llm.model)
+        self.n_vocab = L.llama_vocab_n_tokens(self.vocab)
         self.batch = L.llama_batch_init(n_batch, 0, 1)
         self._inbox: queue.Queue[_Req | None] = queue.Queue()
         self._free = list(range(n_parallel))
@@ -101,25 +122,69 @@ class BatchEngine:
         seed: int | None = None,
         timeout: float | None = None,
     ) -> tuple[str, int]:
-        if self._closed:
-            raise EngineClosed("engine closed")
-        if not tokens:
-            raise ValueError("empty prompt")
-        if len(tokens) + 1 > self.n_ctx_per_seq:
-            raise ValueError(f"prompt is {len(tokens)} tokens; this miner's context is {self.n_ctx_per_seq}")
+        req = self.generate(tokens, max_tokens, temperature, stop, seed=seed, timeout=timeout)
+        return req.text, len(req.out)
+
+    def generate(
+        self,
+        tokens: list[int],
+        max_tokens: int,
+        temperature: float = 0.7,
+        stop: list[str] | None = None,
+        seed: int | None = None,
+        job_seed: int | None = None,
+        timeout: float | None = None,
+    ) -> _Req:
+        """Like submit(), returning the finished request: `.text`, `.out`
+        (token ids) and, with `job_seed`, `.trace`."""
         req = _Req(
             tokens=list(tokens),
             max_tokens=max(1, int(max_tokens)),
             temperature=float(temperature),
             stop=[s for s in (stop or []) if s],
             seed=random.getrandbits(32) if seed is None else seed,
+            job_seed=job_seed,
+            trace=Trace() if job_seed is not None else None,
         )
+        return self._run(req, timeout)
+
+    def logits_after(self, tokens: list[int], generated: list[int] | None = None,
+                     timeout: float | None = None) -> np.ndarray:
+        """The model's logits for the token that would follow `tokens` +
+        `generated`. `tokens` (the prompt) is decoded as a batch and
+        `generated` one token per step, the way a miner produced them: on
+        quantized models the two ways give visibly different floats, so a
+        checker must replay the miner's steps to compare like with like."""
+        req = _Req(tokens=list(tokens), max_tokens=1, temperature=0.0, stop=[], seed=0, probe=True,
+                   forced=list(generated or []))
+        if len(req.tokens) + len(req.forced) + 1 > self.n_ctx_per_seq:
+            raise ValueError("sequence is longer than this miner's context")
+        return self._run(req, timeout).logits
+
+    def logits_at(self, tokens: list[int], generated: list[int], positions: list[int],
+                  timeout: float | None = None) -> dict[int, np.ndarray]:
+        """The logits a miner had when it chose `generated[p]`, for each p in
+        `positions`, in one replay of the job up to the last of them."""
+        last = max(positions)
+        req = _Req(tokens=list(tokens), max_tokens=1, temperature=0.0, stop=[], seed=0, probe=True,
+                   forced=list(generated[:last]), capture_at=set(int(p) for p in positions))
+        if len(req.tokens) + len(req.forced) + 1 > self.n_ctx_per_seq:
+            raise ValueError("sequence is longer than this miner's context")
+        return self._run(req, timeout).captured
+
+    def _run(self, req: _Req, timeout: float | None) -> _Req:
+        if self._closed:
+            raise EngineClosed("engine closed")
+        if not req.tokens:
+            raise ValueError("empty prompt")
+        if len(req.tokens) + 1 > self.n_ctx_per_seq:
+            raise ValueError(f"prompt is {len(req.tokens)} tokens; this miner's context is {self.n_ctx_per_seq}")
         self._inbox.put(req)
         if not req.done.wait(timeout):
             raise TimeoutError("generation timed out")
         if req.error:
             raise RuntimeError(req.error)
-        return req.text, len(req.out)
+        return req
 
     def close(self) -> None:
         if self._closed:
@@ -154,11 +219,23 @@ class BatchEngine:
             if req is None:
                 return False
             req.seq = self._free.pop(0)
-            req.sampler = self._make_sampler(req)
+            req.sampler = None if (req.probe or req.job_seed is not None) else self._make_sampler(req)
             L.llama_memory_seq_rm(self.mem, req.seq, -1, -1)
             self._active.append(req)
             block = False
         return True
+
+    def _logits(self, idx: int) -> np.ndarray:
+        """This step's logits for batch output `idx` (a view; copy to keep)."""
+        return np.ctypeslib.as_array(L.llama_get_logits_ith(self.ctx, idx), shape=(self.n_vocab,))
+
+    @staticmethod
+    def _top(arr: np.ndarray) -> tuple[list[int], list[float]]:
+        """The TOP_K candidates: highest logit first, ties by token id."""
+        k = min(TOP_K, arr.shape[0])
+        part = np.argpartition(arr, -k)[-k:]
+        order = part[np.lexsort((part, -arr[part]))]
+        return order.tolist(), arr[order].astype(float).tolist()
 
     def _add(self, n: int, token: int, pos: int, seq: int, logits: bool) -> None:
         b = self.batch
@@ -217,7 +294,22 @@ class BatchEngine:
             for r in list(self._active):
                 if r.logit_idx < 0:
                     continue
-                tok = L.llama_sampler_sample(r.sampler, self.ctx, r.logit_idx)
+                if r.probe:
+                    if len(r.out) in r.capture_at:
+                        r.captured[len(r.out)] = self._logits(r.logit_idx).copy()
+                    if len(r.out) < len(r.forced):
+                        r.out.append(r.forced[len(r.out)])
+                    else:
+                        r.logits = self._logits(r.logit_idx).copy()
+                        self._finish(r)
+                    continue
+                if r.job_seed is not None:
+                    ids, logits = self._top(self._logits(r.logit_idx))
+                    tok = pick_token(ids, logits, r.temperature, r.job_seed, len(r.out))
+                    if not L.llama_vocab_is_eog(self.vocab, tok):
+                        r.trace.add(tok, ids, logits)
+                else:
+                    tok = L.llama_sampler_sample(r.sampler, self.ctx, r.logit_idx)
                 if L.llama_vocab_is_eog(self.vocab, tok):
                     self._finish(r)
                     continue

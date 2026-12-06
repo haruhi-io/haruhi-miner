@@ -30,6 +30,7 @@ RUN pip install --no-cache-dir /wheels/*.whl -r requirements.txt && rm -rf /whee
 COPY proto ./proto
 COPY miner ./miner
 COPY shard ./shard
+COPY validator ./validator
 COPY wallet ./wallet
 COPY chain ./chain
 COPY ledger ./ledger

@@ -1,10 +1,15 @@
 """Local wallet file store. Protect this file: it holds the seed phrase and private keys.
 
-Wallet file version 2 holds a BIP-39 seed phrase. Accounts are derived from it
-with SLIP-0010 at m/44'/<coin_type>'/<account>' (see wallet/hd.py), so the
-24 words alone restore every derived account. Keys imported with
-`import_keypair`, and accounts from version-1 files (random keys, no seed),
-are kept as "imported": the seed phrase does NOT restore those.
+The wallet file holds a BIP-39 seed phrase. Accounts are post-quantum
+(Ed25519 + ML-DSA-65) keys derived from it at m/44'/<coin_type>'/<account>' (see
+wallet/hd.py), so the 24 words alone restore every derived account. Keys
+imported with `import_keypair` are kept as "imported": the seed phrase does
+NOT restore those.
+
+File version 3. Files from versions 1 and 2 hold Ed25519 keys, which the
+chain no longer accepts; they are refused with a message saying so. A
+version 2 seed phrase still works: `restore` it into a new file to get the
+post-quantum accounts of the same paths.
 
 A wallet belongs to one network (wallet/network.py). Opening it with a
 different NETWORK is refused, so testnet keys never end up making mainnet
@@ -20,9 +25,9 @@ from pathlib import Path
 
 from wallet import bip39, hd, network
 from wallet.address import is_valid_address, pubkey_to_address
-from wallet.keys import Keypair
+from wallet.keys import KEY_ALGO, Keypair, is_public_key_hex
 
-FILE_VERSION = 2
+FILE_VERSION = 3
 
 
 class WalletError(ValueError):
@@ -62,8 +67,16 @@ class WalletStore:
                     f"{self.path} is a {saved_net} wallet but NETWORK={self.network.name}; "
                     f"set NETWORK={saved_net} or use another wallet file"
                 )
+        accounts = [WalletAccount(**a) for a in raw.get("accounts", [])]
+        if int(raw.get("version", 1)) < FILE_VERSION and accounts:
+            raise WalletError(
+                f"{self.path} is an old wallet file with Ed25519 keys. Haruhi now uses post-quantum "
+                f"({KEY_ALGO}) keys and addresses, and the old ones are not valid any more. "
+                "Create a new wallet file"
+                + (", or `restore` this file's seed phrase into one." if raw.get("mnemonic") else ".")
+            )
         self.mnemonic = raw.get("mnemonic")
-        self.accounts = [WalletAccount(**a) for a in raw.get("accounts", [])]
+        self.accounts = accounts
 
     def save(self) -> None:
         payload = {
@@ -109,6 +122,8 @@ class WalletStore:
     def _add(self, label: str, keypair: Keypair, path: str) -> WalletAccount:
         if any(a.label == label for a in self.accounts):
             raise ValueError(f"label already exists: {label}")
+        if not is_public_key_hex(keypair.public_key_hex):
+            raise WalletError(f"wallet accounts must be {KEY_ALGO} keys")
         acct = WalletAccount(
             label=label,
             address=pubkey_to_address(keypair.public_key_hex),

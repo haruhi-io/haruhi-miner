@@ -35,6 +35,10 @@ class CapacityOffer(BaseModel):
     miner_id: str
     endpoint: str
     ram_gb: float
+    # GPU memory the miner offloads layers into (N_GPU_LAYERS), 0 = CPU only.
+    # Optional and additive: older miners and gateways ignore it. Hardware
+    # stays open: a model may sit in RAM, VRAM, or split across both.
+    vram_gb: float = 0
     models: list[ModelOffer] = Field(default_factory=list)
     price_atoms_per_1k_tokens: int = 50_000
     updated_at: float = Field(default_factory=time.time)
@@ -42,6 +46,11 @@ class CapacityOffer(BaseModel):
     share_eligible: bool = False
     earns_share_coins: bool = False
     payout_address: str = ""  # where this miner's block-reward share goes
+    # For sealed prompts: the miner's node key, and its X25519 encryption key
+    # signed by that node key (proto/sealing.py), so a gateway can't swap it.
+    node_pubkey: str = ""
+    enc_pubkey: str = ""
+    enc_sig: str = ""
     in_flight: int = 0  # jobs running or queued right now
     max_queue: int = 4  # waiting jobs allowed on top of the running ones
     parallel: int = 1  # jobs generated at the same time (continuous batching slots)
@@ -56,7 +65,8 @@ class CapacityOffer(BaseModel):
         return self.in_flight / max(1, self.parallel)
 
     def supports(self, model_id: str, min_ram_gb: float) -> bool:
-        if self.ram_gb < min_ram_gb:
+        # RAM and VRAM both hold weights (llama.cpp splits layers across them).
+        if self.ram_gb + self.vram_gb < min_ram_gb:
             return False
         return any(m.model_id == model_id for m in self.models)
 
@@ -74,6 +84,10 @@ class Quote(BaseModel):
     requested_model: str = ""  # what the user asked for (e.g. "pouw-auto")
     error: str = ""  # unknown_model | no_capacity | over_budget
     work_weight: int = 1  # the model's work units per output token
+    payout_address: str = ""  # the chosen miner's own address (self-pay sends coins here)
+    node_pubkey: str = ""  # the chosen miner's node key and signed encryption key (sealed prompts)
+    enc_pubkey: str = ""
+    enc_sig: str = ""
 
 
 class QuoteRequest(BaseModel):

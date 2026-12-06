@@ -94,7 +94,8 @@ def payout_address(data_dir: Path, log=print) -> str:
 
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--gateway", default=os.getenv("GATEWAY_URL", ""))
+    ap.add_argument("--gateway", default=os.getenv("GATEWAY_URL", ""),
+                    help="gateway URL; several, comma-separated, to serve more than one")
     ap.add_argument("--model-id", default=os.getenv("MODEL_ID", "tinyllama-1.1b-q4"))
     ap.add_argument("--model-path", default=os.getenv("MODEL_PATH", ""))
     ap.add_argument("--data-dir", default=os.getenv("DATA_DIR", str(ROOT / "data" / "miner")))
@@ -123,6 +124,7 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     os.environ["MINER_ADDRESS"] = address
+    os.environ.setdefault("TRACE_DIR", str(data_dir / "traces"))  # spot-check traces survive a restart
     from miner.pull_client import PullClient
     from miner.worker import MinerWorker
 
@@ -132,7 +134,24 @@ def main(argv: list[str] | None = None) -> int:
         model_id=args.model_id,
         require_gguf=True,
         payout_address=address,
+        identity=identity,
     )
+    wallet = _local_wallet_for(address, data_dir / "wallet.json")
+    if wallet is not None:
+        from wallet.store import WalletStore
+
+        store = WalletStore(wallet)
+        worker.authorize_payout(store.keypair(next(a.label for a in store.accounts if a.address == address)))
+    elif worker.payout_auth is not None:
+        from proto.signing import miner_auth_ok
+
+        if not miner_auth_ok(identity.node_id, address, *worker.payout_auth):
+            print("[miner] MINER_AUTH does not authorise this node key for MINER_ADDRESS: the chain will "
+                  f"refuse this miner's work. Make it again with --node-key {identity.node_id}.")
+    else:
+        print("[miner] MINER_ADDRESS's key isn't on this machine and MINER_AUTH isn't set: once the network "
+              "spot-checks work, it will refuse this miner's jobs. On the machine holding that key run "
+              f"`python -m wallet authorize-miner --node-key {identity.node_id}` and set MINER_AUTH here.")
     stop = threading.Event()
     for sig in (signal.SIGINT, signal.SIGTERM):
         try:
@@ -148,14 +167,62 @@ def main(argv: list[str] | None = None) -> int:
         restart.set()
         stop.set()
 
-    pull = PullClient(worker, args.gateway, identity)
-    _start_dashboard(dashboard, worker, pull, args.gateway, address, data_dir, request_restart)
-    print(f"[miner] serving {args.model_id} with {worker.parallel} slots; Ctrl+C to stop")
+    # More than one gateway: no single operator controls this miner's work.
+    gateways = [g.strip().rstrip("/") for g in args.gateway.split(",") if g.strip()]
+    pulls = [PullClient(worker, g, identity) for g in gateways]
+    pull = pulls[0]
+    _start_dashboard(dashboard, worker, pull, gateways[0], address, data_dir, request_restart)
+    _start_validator(address, data_dir, gateways, stop, worker)
+    chains = [c.strip() for c in os.getenv("CHAIN_URL", "").split(",") if c.strip()]
+    _start_reveals(worker, chains + [g + "/chain" for g in gateways], stop)
+    print(f"[miner] serving {args.model_id} with {worker.parallel} slots on {len(gateways)} gateway(s); "
+          "Ctrl+C to stop")
+    extra = [threading.Thread(target=p.run, args=(stop,), name=f"gateway-{i}", daemon=True)
+             for i, p in enumerate(pulls[1:], start=1)]
+    for t in extra:
+        t.start()
     pull.run(stop)
+    for t in extra:
+        t.join(timeout=pull.wait_s + 120)
     if restart.is_set():
         print("[miner] restarting")
         dashboard.restart_process()
     return 0
+
+
+def _start_reveals(worker, chain_url: list[str], stop: threading.Event) -> None:
+    """Post spot-check reveals for the jobs the chain selects (proto/trace.py)."""
+    def loop() -> None:
+        while not stop.wait(20):
+            try:
+                n = worker.post_due_reveals(chain_url)
+                if n:
+                    print(f"[miner] posted {n} spot-check reveal(s)")
+            except Exception as exc:  # noqa: BLE001 - chain unreachable: try again
+                print(f"[miner] could not check for spot checks: {exc}")
+
+    threading.Thread(target=loop, name="reveals", daemon=True).start()
+
+
+def _start_validator(address: str, data_dir: Path, gateways: list[str], stop: threading.Event,
+                     worker=None) -> None:
+    """Judge jobs as `address` (GO-LIVE 3.5b) when this machine holds its key.
+    The chain draws committees from addresses that did recent work, so the
+    payout key is the validator key. VALIDATE=0 turns it off."""
+    if os.getenv("VALIDATE", "1").strip().lower() in ("0", "false", "no", "off"):
+        return
+    wallet = _local_wallet_for(address, data_dir / "wallet.json")
+    if wallet is None:
+        print("[validator] off: the payout key is not on this machine (MINER_ADDRESS is external)")
+        return
+    from validator.pull_client import ValidatorClient
+    from wallet.store import WalletStore
+
+    store = WalletStore(wallet)
+    label = next(a.label for a in store.accounts if a.address == address)
+    # Spot checks recompute other miners' logits with this machine's own model.
+    ValidatorClient(store.keypair(label), gateways,
+                    checker=worker.spot_check if worker is not None else None).start(stop)
 
 
 def _local_wallet_for(address: str, wallet: Path) -> Path | None:

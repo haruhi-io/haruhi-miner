@@ -64,6 +64,11 @@ class PullClient:
             miner_id=w.miner_id, model_id=w.model_id, model_path=w.model_path, backend=w.backend
         )
         offer.payout_address = w.payout_address
+        if getattr(w, "identity", None) is not None:
+            from proto.sealing import publish_enc_key
+
+            offer.node_pubkey = w.identity.node_id
+            offer.enc_pubkey, offer.enc_sig = publish_enc_key(w.identity)
         offer.parallel = self.slots
         offer.max_queue = w.max_queue
         offer.endpoint = ""

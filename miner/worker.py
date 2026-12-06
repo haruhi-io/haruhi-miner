@@ -11,6 +11,8 @@ import time
 from pathlib import Path
 from typing import Any
 
+from collections import OrderedDict
+
 from proto.schemas import InferenceJob, JobResult
 
 
@@ -96,7 +98,17 @@ class MinerWorker:
         model_id: str | None = None,
         require_gguf: bool | None = None,
         payout_address: str | None = None,
+        identity: Any = None,
     ) -> None:
+        # Node key that signs each result (proto/signing.py). MINER_NODE_KEY
+        # names a key file for miners started without one (push / in-process).
+        if identity is None and os.getenv("MINER_NODE_KEY"):
+            from shard.transport import NodeIdentity
+
+            identity = NodeIdentity.load_or_create(os.environ["MINER_NODE_KEY"])
+        self.identity = identity
+        if identity is not None:
+            miner_id = f"m-{identity.node_id[:16]}"
         self.miner_id = miner_id or os.getenv("MINER_ID", "miner-1")
         self._payout_address = payout_address
         self.model_path = model_path if model_path is not None else os.getenv("MODEL_PATH")
@@ -108,10 +120,28 @@ class MinerWorker:
         )
         self.n_ctx = int(os.getenv("N_CTX") or 2048)
         self.n_threads = int(os.getenv("N_THREADS") or os.cpu_count() or 4)
+        # Threads for reading the prompt. Generation is limited by memory speed
+        # (extra threads don't help), prompt reading by compute (they do).
+        self.n_threads_batch = int(os.getenv("N_THREADS_BATCH") or self.n_threads)
         self.n_gpu_layers = int(os.getenv("N_GPU_LAYERS") or 0)  # CPU default
         self._llm: Any = None
         self._load_error: str | None = None
         self.backend = "mock"
+        # Logit traces of recent jobs (proto/trace.py), kept until the chain
+        # has had its chance to select them for a spot check. About 120 KB
+        # per 256-token job. Each: {"trace", "params", "at", "settled"}.
+        self._traces: OrderedDict[str, dict[str, Any]] = OrderedDict()
+        self._running: set[str] = set()  # traced job ids being generated right now
+        self._trace_keep = int(os.getenv("TRACE_KEEP") or 1000)
+        self._trace_lock = threading.Lock()
+        # Saved here too, so a restart inside a reveal window loses nothing.
+        self._trace_dir = Path(os.environ["TRACE_DIR"]) if os.getenv("TRACE_DIR") else None
+        self._load_traces()
+        # (payout public key, signature): the payout address authorising this
+        # node key. MINER_AUTH="pubkey:signature" for a key kept elsewhere
+        # (`python -m wallet authorize-miner`).
+        auth = os.getenv("MINER_AUTH", "")
+        self.payout_auth: tuple[str, str] | None = tuple(auth.split(":", 1)) if ":" in auth else None
         # llama.cpp model objects are not thread-safe: concurrent calls crash
         # the process. One job runs at a time; up to MAX_QUEUE more may wait.
         self._llm_lock = threading.Lock()
@@ -166,7 +196,7 @@ class MinerWorker:
         try:
             print(
                 f"[miner] loading GGUF {p} "
-                f"(n_ctx={self.n_ctx}, n_threads={self.n_threads}, "
+                f"(n_ctx={self.n_ctx}, n_threads={self.n_threads}/{self.n_threads_batch}, "
                 f"n_gpu_layers={self.n_gpu_layers})"
             )
             batched = self.n_parallel > 1
@@ -176,6 +206,7 @@ class MinerWorker:
                 # the engine opens its own n_parallel x n_ctx context.
                 n_ctx=256 if batched else self.n_ctx,
                 n_threads=self.n_threads,
+                n_threads_batch=self.n_threads_batch,
                 n_gpu_layers=self.n_gpu_layers,
                 verbose=os.getenv("LLAMA_VERBOSE", "0") in ("1", "true", "True"),
             )
@@ -188,6 +219,7 @@ class MinerWorker:
                     n_parallel=self.n_parallel,
                     n_ctx_per_seq=self.n_ctx,
                     n_threads=self.n_threads,
+                    n_threads_batch=self.n_threads_batch,
                 )
                 self._chat_formatter = self._make_chat_formatter()
                 print(f"[miner] continuous batching: {self.n_parallel} jobs at once")
@@ -208,6 +240,7 @@ class MinerWorker:
             "require_gguf": self.require_gguf,
             "n_ctx": self.n_ctx,
             "n_threads": self.n_threads,
+            "n_threads_batch": self.n_threads_batch,
             "n_gpu_layers": self.n_gpu_layers,
             "load_error": self._load_error,
             "gguf_loaded": self._llm is not None,
@@ -239,7 +272,7 @@ class MinerWorker:
 
         return served_model_ids(self.model_id, self.model_path, self.backend)
 
-    def _run_llama_serialized(self, job: InferenceJob) -> tuple[str, int]:
+    def _run_llama_serialized(self, job: InferenceJob) -> tuple[str, int, Any]:
         with self._count_lock:
             # `parallel` running + max_queue waiting
             if self.in_flight >= self.parallel + self.max_queue:
@@ -247,9 +280,9 @@ class MinerWorker:
             self.in_flight += 1
         try:
             if self._engine is not None:
-                return self._run_llama_batched(job)
+                return self._run_llama_traced(job)
             with self._llm_lock:
-                return self._run_llama(job)
+                return (*self._run_llama(job), None)  # the one-at-a-time path keeps no trace
         finally:
             with self._count_lock:
                 self.in_flight -= 1
@@ -272,6 +305,31 @@ class MinerWorker:
 
     def _run_llama_batched(self, job: InferenceJob) -> tuple[str, int]:
         """Same prompts as `_run_llama`, generated through the batch engine."""
+        return self._run_llama_traced(job)[:2]
+
+    def _run_llama_traced(self, job: InferenceJob) -> tuple[str, int, Any]:
+        """(answer, tokens, trace). With a sample seed the job is sampled by
+        the public rule and its logits are recorded (proto/trace.py)."""
+        tokens, stop = self._prompt_tokens(job)
+        budget = job.max_tokens + (self.reasoning_budget if self.harmony else 0)
+        trace = None
+        if job.sample_seed >= 0:
+            req = self._engine.generate(tokens, budget, temperature=job.temperature, stop=stop,
+                                        job_seed=job.sample_seed)
+            raw, n_out, trace = req.text, len(req.out), req.trace
+        else:
+            raw, n_out = self._engine.submit(tokens, budget, temperature=job.temperature, stop=stop)
+        text, n = self._final_answer(raw, n_out, job.max_tokens)
+        return text, n, trace
+
+    def _final_answer(self, raw: str, n_out: int, max_tokens: int) -> tuple[str, int]:
+        """(answer, tokens counted) from the engine's raw text."""
+        if self.harmony:
+            return self._harmony_answer(raw, max_tokens)
+        return self._clean(raw), max(1, n_out)
+
+    def _prompt_tokens(self, job: InferenceJob) -> tuple[list[int], list[str]]:
+        """(prompt token ids, stop strings) exactly as this model is prompted."""
         llm = self._llm
         if self._chat_formatter is not None:
             res = self._chat_formatter(messages=chat_messages(job.prompt))
@@ -284,11 +342,7 @@ class MinerWorker:
         else:
             stop = ["\nuser:", "\nsystem:"]
             tokens = llm.tokenize(self._format_prompt(job).encode("utf-8"), add_bos=True)
-        budget = job.max_tokens + (self.reasoning_budget if self.harmony else 0)
-        text, n = self._engine.submit(tokens, budget, temperature=job.temperature, stop=stop)
-        if self.harmony:
-            return self._harmony_answer(text, job.max_tokens)
-        return self._clean(text), max(1, n)
+        return tokens, stop
 
     def _harmony_answer(self, text: str, max_tokens: int) -> tuple[str, int]:
         """The final answer, capped at the tokens the job asked for. The hidden
@@ -306,22 +360,59 @@ class MinerWorker:
         return strip_thinking(text) if self.disable_thinking else text.strip()
 
     def run_job(self, job: InferenceJob) -> JobResult:
+        if job.reveal_job_id:
+            # A spot check asking for one position of an earlier job's trace.
+            return JobResult.from_output(
+                job_id=job.job_id, miner_id=self.miner_id, model_id=job.model_id or self.model_id,
+                output_text="", tokens_generated=0, latency_ms=0.0,
+                metrics={"reveal": self.reveal(job.reveal_job_id, job.reveal_positions)},
+            )
         if self._llm is not None and job.model_id and job.model_id not in self.served_model_ids():
             # Never answer for a model this machine is not running.
             raise ModelNotServedError(
                 f"job asks for {job.model_id!r}; this miner serves {self.served_model_ids()}"
             )
+        if job.sample_seed >= 0:
+            from proto.trace import revealable
+
+            # Never take a traced job this miner couldn't answer a spot check for.
+            budget = job.max_tokens + (self.reasoning_budget if self.harmony else 0)
+            problem = revealable(job.job_id, job.model_id, job.temperature, budget, job.sample_seed)
+            if not problem and self._llm is not None and self._engine is None:
+                problem = "this miner records no logit traces (N_PARALLEL must be at least 2)"
+            with self._trace_lock:
+                if not problem and (job.job_id in self._traces or job.job_id in self._running):
+                    # A second run would give a different trace (batch noise) and
+                    # replace the one already committed to.
+                    problem = "this job id was already run here"
+                if not problem:
+                    self._running.add(job.job_id)  # reserved before running: two at once can't both pass
+            if problem:
+                raise ValueError(f"refusing the job: {problem}")
+        try:
+            return self._run_job(job)
+        finally:
+            with self._trace_lock:
+                self._running.discard(job.job_id)
+
+    def _run_job(self, job: InferenceJob) -> JobResult:
         started = time.perf_counter()
+        run, prompt_key = self._open(job)
         if self._llm is not None:
-            output, tokens = self._run_llama_serialized(job)
+            output, tokens, trace = self._run_llama_serialized(run)
             backend = "llama"
         else:
             if self.require_gguf:
                 raise RuntimeError("REQUIRE_GGUF=1 but no model loaded")
-            output, tokens = self._run_mock(job)
+            output, tokens = self._run_mock(run)
             backend = "mock"
+            trace = None
+            if run.sample_seed >= 0:
+                from proto.trace import toy_trace
+
+                trace = toy_trace(run.prompt, tokens, run.temperature, run.sample_seed)
         latency_ms = (time.perf_counter() - started) * 1000.0
-        return JobResult.from_output(
+        result = JobResult.from_output(
             job_id=job.job_id,
             miner_id=self.miner_id,
             model_id=job.model_id or self.model_id,
@@ -336,6 +427,262 @@ class MinerWorker:
                 "parallel": self.parallel,
             },
         )
+        if trace is not None and len(trace):
+            result.trace_root, result.trace_len = trace.root(), len(trace)
+            self._keep_trace(job.job_id, trace, run.public_params())
+        if self.payout_auth is not None:
+            result.payout_pubkey, result.payout_sig = self.payout_auth
+        if self.identity is not None:
+            result.sign(self.identity, job.commitment())
+        if prompt_key is not None:
+            result.sealed_keys = self._seal_for_committee(job, prompt_key)
+        return result
+
+    def reveal(self, job_id: str, positions: list[int]) -> dict[str, Any] | None:
+        """The asked-for positions of a recent job's trace, with their proofs,
+        signed with the node key (None if the trace is gone)."""
+        with self._trace_lock:
+            trace = (self._traces.get(job_id) or {}).get("trace")
+        positions = [int(p) for p in positions]
+        if (trace is None or not positions or len(positions) > 64 or self.identity is None
+                or not all(0 <= p < len(trace) for p in positions)):
+            return None
+        from proto.signing import reveal_hash, reveal_message, sign_with
+
+        out = trace.reveal(positions)
+        out["miner_pubkey"], out["signature"] = sign_with(self.identity, reveal_message(
+            job_id=job_id, trace_root=trace.root(), positions=positions, reveal_hash=reveal_hash(out)))
+        return out
+
+    def post_due_reveals(self, chain_url: str | list[str], http: Any = None) -> int:
+        """Ask the chain which of this miner's recent jobs it selected for a
+        spot check, and post those reveals (chain/committee.py). A selected
+        job left unrevealed past its deadline costs the miner its pay for the
+        job and part of its deposit, so this runs every few seconds and keeps
+        posting until the reveal is in a block.
+
+        Every chain URL given is asked. A job is dropped only when every node
+        that answered says there is nothing left to do, so one node that lies,
+        errors or is down can't keep this miner from revealing through
+        another. Returns how many reveals it posted."""
+        import httpx
+
+        http = http or httpx
+        chains = [c.rstrip("/") for c in ([chain_url] if isinstance(chain_url, str) else chain_url) if c]
+        with self._trace_lock:
+            waiting = [(j, r) for j, r in self._traces.items() if not r["settled"]]
+        posted = 0
+        for job_id, rec in waiting:
+            try:
+                posted += self._reveal_if_due(job_id, rec, chains, http)
+            except Exception as exc:  # noqa: BLE001 - one job's trouble must not stop the others
+                print(f"[miner] spot-check lookup for {job_id} failed: {exc}")
+        return posted
+
+    def _reveal_if_due(self, job_id: str, rec: dict[str, Any], chains: list[str], http: Any) -> int:
+        answered = finished = unknown = waiting = posted = 0
+        for chain in chains:
+            try:
+                r = http.get(f"{chain}/work/job/{job_id}", timeout=10)
+                if r.status_code == 404:
+                    unknown += 1
+                    continue
+                if r.status_code != 200:
+                    continue
+                info = r.json()
+                spot = info["spot"]
+                if not spot.get("known"):
+                    waiting += 1  # this node hasn't seen the next block yet; another may have
+                    continue
+                answered += 1
+                if not spot.get("selected") or spot.get("revealed") or int(info["tip"]) > int(spot["deadline"]):
+                    finished += 1  # this node: not asked, in a block, or too late to matter
+                    continue
+                if spot.get("pending"):
+                    continue  # accepted there, waiting for a block; checked again next time
+                reveal = self.reveal(job_id, spot["positions"])
+                if reveal is None:
+                    continue
+                resp = http.post(f"{chain}/work/reveal", timeout=10, json={
+                    "job_height": info["height"], "job_id": job_id, "params": rec["params"], "reveal": reveal})
+                if resp.status_code == 200:
+                    posted = 1  # and go on: every node that still wants it gets it
+                else:
+                    print(f"[miner] {chain} refused the reveal for {job_id}: {resp.status_code} {resp.text[:200]}")
+            except Exception:  # noqa: BLE001 - that node is down or answering nonsense: try the next
+                continue
+        if answered and finished == answered and not waiting:
+            self._settle(job_id)
+        elif not answered and not waiting and unknown and time.time() - rec["at"] > 7200:
+            self._settle(job_id)  # never recorded anywhere (rejected, unpaid)
+        return posted
+
+    # ---- traces on disk: a restart must not cost the miner its deposit
+
+    def _trace_file(self, job_id: str) -> Path | None:
+        if self._trace_dir is None:
+            return None
+        return self._trace_dir / (hashlib.sha256(job_id.encode()).hexdigest()[:32] + ".json")
+
+    def _keep_trace(self, job_id: str, trace: Any, params: dict[str, Any]) -> None:
+        rec = {"trace": trace, "params": params, "at": time.time(), "settled": False}
+        with self._trace_lock:
+            self._traces[job_id] = rec
+            drop: list[str] = []
+            # Settled traces go first; an unsettled one only when badly over the limit.
+            for jid, r in self._traces.items():
+                if len(self._traces) - len(drop) <= self._trace_keep:
+                    break
+                if r["settled"]:
+                    drop.append(jid)
+            over = len(self._traces) - len(drop) - 4 * self._trace_keep
+            drop.extend(list(j for j in self._traces if j not in drop)[: max(0, over)])
+            for jid in drop:
+                del self._traces[jid]
+        f = self._trace_file(job_id)
+        if f is not None:
+            try:
+                f.write_text(json.dumps({"job_id": job_id, "params": params, "at": rec["at"],
+                                         **trace.to_dict()}), "utf-8")
+            except OSError as exc:
+                print(f"[miner] could not save the trace of {job_id}: {exc}")
+        for jid in drop:
+            self._forget_file(jid)
+
+    def _forget_file(self, job_id: str) -> None:
+        f = self._trace_file(job_id)
+        if f is not None:
+            f.unlink(missing_ok=True)
+
+    def _settle(self, job_id: str) -> None:
+        with self._trace_lock:
+            rec = self._traces.get(job_id)
+            if rec is not None:
+                rec["settled"] = True
+        self._forget_file(job_id)
+
+    def _load_traces(self) -> None:
+        from proto.trace import Trace
+
+        if self._trace_dir is None:
+            return
+        self._trace_dir.mkdir(parents=True, exist_ok=True)
+        for f in sorted(self._trace_dir.glob("*.json"), key=lambda x: x.stat().st_mtime):
+            try:
+                d = json.loads(f.read_text("utf-8"))
+                self._traces[d["job_id"]] = {"trace": Trace.from_dict(d), "params": d["params"],
+                                             "at": float(d["at"]), "settled": False}
+            except Exception:  # noqa: BLE001 - a damaged file must never stop the miner starting
+                f.unlink(missing_ok=True)
+
+    def authorize_payout(self, keypair: Any) -> None:
+        """Have the payout address's key authorise this miner's node key
+        (proto/signing.py miner_auth_message). Penalties fall on the payout
+        address, so the chain only credits work its owner has signed for."""
+        from proto.signing import miner_auth_message, sign_with
+
+        if self.identity is None:
+            raise RuntimeError("no node key to authorise")
+        self.payout_auth = sign_with(keypair, miner_auth_message(self.identity.node_id, self.payout_address))
+
+    def _holds_exact_model(self, model_id: str) -> bool:
+        """Whether this machine's file is the exact GGUF the registry pins for
+        `model_id`. A checker with another build of the "same" model would
+        report honest miners as mismatches."""
+        pin = registry_flags(model_id).get("gguf_sha256")
+        if not pin or self._llm is None:
+            return True
+        stamp = Path(str(self.model_path) + ".sha256")
+        try:
+            return stamp.is_file() and stamp.read_text().strip() == pin
+        except OSError:
+            return False
+
+    def spot_check(self, job: InferenceJob, output_text: str, reveal: Any, trace_root: str, trace_len: int,
+                   positions: list[int], tokens_generated: int | None = None) -> tuple[bool | None, str]:
+        """Check another miner's revealed positions against this machine's
+        own model. (True, "ok") = all match; (False, why) = one doesn't;
+        (None, why) = can't tell (this machine doesn't hold the model).
+        `job` must carry the readable prompt."""
+        from proto.trace import check_reveal, compare_logits, toy_logits
+
+        positions = [int(p) for p in positions]
+        bad = check_reveal(reveal, trace_root, trace_len, positions, job.temperature, job.sample_seed)
+        if bad:
+            return False, bad  # needs no model: anyone can see this
+        if job.model_id not in self.served_model_ids() or not self._holds_exact_model(job.model_id):
+            return None, f"this machine doesn't hold the exact build of {job.model_id!r}"
+        emitted = [int(t) for t in reveal["tokens"]]
+        if self._llm is None:
+            mine = {p: toy_logits(job.prompt, emitted[:p]) for p in positions}
+        else:
+            if self._engine is None:
+                return None, "this miner runs without the batch engine (N_PARALLEL=1) and can't replay"
+            tokens, stop = self._prompt_tokens(job)
+            raw = self._llm.detokenize(emitted).decode("utf-8", errors="ignore")
+            hit = next((s for s in stop if s and s in raw), None)
+            if hit is not None:
+                raw = raw[: raw.index(hit)]
+            text, n = self._final_answer(raw, len(emitted), job.max_tokens)
+            if text != output_text:
+                return False, "the answer is not what the committed tokens spell"
+            if tokens_generated is not None and int(tokens_generated) != n:
+                return False, f"{tokens_generated} tokens were billed; the committed tokens give {n}"
+            with self._count_lock:
+                self.in_flight += 1
+            try:
+                mine = self._engine.logits_at(tokens, emitted, positions)  # one replay for all of them
+            finally:
+                with self._count_lock:
+                    self.in_flight -= 1
+        for leaf in reveal["leaves"]:
+            diff = compare_logits(leaf["ids"], leaf["logits"], mine[int(leaf["position"])])
+            if diff:
+                return False, f"position {leaf['position']}: {diff}"
+        return True, "ok"
+
+    def _open(self, job: InferenceJob) -> tuple[InferenceJob, bytes | None]:
+        """The job with its prompt readable, and the prompt key if it was sealed."""
+        if not job.sealed_prompt:
+            return job, None
+        if self.identity is None:
+            raise RuntimeError("sealed prompt, but this miner has no node key to open it")
+        from proto.sealing import decrypt_prompt, enc_private_for, open_sealed
+
+        k = open_sealed(enc_private_for(self.identity), job.prompt_key)
+        return job.opened(decrypt_prompt(job.sealed_prompt, k)), k
+
+    def _seal_for_committee(self, job: InferenceJob, k: bytes) -> dict[str, str]:
+        """Seal the prompt key to each committee member whose encryption key is
+        signed by its own validator key. With CHAIN_URL set, members must also
+        be on the committee the chain drew, so a gateway can't add itself."""
+        from proto.sealing import enc_key_ok, seal
+        from proto.signing import validator_address
+
+        drawn = self._chain_committee(job)
+        out: dict[str, str] = {}
+        for m in job.committee:
+            try:
+                ok = (validator_address(m["validator_pubkey"]) == m["validator_id"]
+                      and enc_key_ok(m["validator_pubkey"], m["enc_pubkey"], m["enc_sig"])
+                      and (drawn is None or m["validator_id"] in drawn))
+            except (KeyError, ValueError):
+                ok = False
+            if ok:
+                out[m["validator_id"]] = seal(m["enc_pubkey"], k)
+        return out
+
+    def _chain_committee(self, job: InferenceJob) -> set[str] | None:
+        chain = os.getenv("CHAIN_URL", "")
+        if not chain:
+            return None
+        import httpx
+
+        r = httpx.get(f"{chain.rstrip('/')}/work/committee", timeout=10.0, params={
+            "job_commitment": job.commitment(), "payout_address": self.payout_address,
+            "seed_height": job.seed_height})
+        c = r.json().get("committee") if r.status_code == 200 else None
+        return set(c["candidates"]) if c else set()
 
     def _format_prompt(self, job: InferenceJob) -> str:
         """Turn gateway-style 'role: text' blobs into a simple chat prompt."""

@@ -1,4 +1,4 @@
-"""Seed phrases (BIP-39), Ed25519 derivation (SLIP-0010), networks, wallet store v2."""
+"""Seed phrases (BIP-39), key derivation (SLIP-0010, then Ed25519 + ML-DSA-65), networks, wallet store."""
 
 from __future__ import annotations
 
@@ -11,10 +11,12 @@ from unittest import mock
 
 from wallet import bip39, hd, network
 from wallet.address import is_valid_address, pubkey_to_address
-from wallet.keys import generate_keypair
+from wallet.keys import Keypair, generate_keypair
 from wallet.store import WalletError, WalletStore
 
 ABANDON_12 = " ".join(["abandon"] * 11 + ["about"])
+# A key as the first testnet's wallets made them: 32-byte seed, 32-byte Ed25519 public key.
+OLD_ED25519 = Keypair("00" * 32, "3b6a27bcceb6a42d62a3a8d02a6f0d73653215771de243a63ac048a18b59da29")
 
 
 class Bip39Tests(unittest.TestCase):
@@ -56,6 +58,15 @@ class Slip10Tests(unittest.TestCase):
     def test_hardened_only(self) -> None:
         with self.assertRaises(ValueError):
             hd.parse_path("m/44'/1031'/0")
+
+    def test_account_key_is_hybrid_and_not_the_slip10_key(self) -> None:
+        seed = bip39.mnemonic_to_seed(ABANDON_12)
+        path = hd.account_path(1031, 0)
+        kp = hd.derive_keypair(seed, path)
+        self.assertEqual(len(kp.public_key), 32 + 1952)
+        self.assertEqual(kp.private_key, hd.key_seed(seed, path))
+        self.assertNotEqual(kp.private_key, hd.derive_private_key(seed, path))
+        self.assertEqual(hd.derive_keypair(seed, path), kp)  # same words, same key
 
     def test_coin_types_differ(self) -> None:
         seed = bip39.mnemonic_to_seed(ABANDON_12)
@@ -114,20 +125,36 @@ class StoreV2Tests(unittest.TestCase):
                 with self.assertRaises(WalletError):
                     WalletStore(p)
 
-    def test_version1_file_loads_as_imported(self) -> None:
+    def test_accounts_are_post_quantum(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
-            p = Path(tmp) / "old.json"
-            kp = generate_keypair()
-            p.write_text(json.dumps({"coin": "haruhi", "accounts": [{
-                "label": "old", "address": pubkey_to_address(kp.public_key_hex),
-                "public_key_hex": kp.public_key_hex, "private_key_hex": kp.private_key_hex,
-                "created_at": 0.0}]}), encoding="utf-8")
-            store = WalletStore(p)
-            self.assertEqual(store.get(label="old").path, "")
-            self.assertFalse(store.has_seed())
-            new = store.create("new")  # adds a seed; old key stays imported
-            self.assertEqual(new.path, "m/44'/1'/0'")
-            self.assertEqual(store.get(label="old").path, "")
+            store = WalletStore(Path(tmp) / "a.json")
+            acct = store.create()
+            self.assertEqual(len(store.keypair().public_key), 32 + 1952)
+            self.assertTrue(acct.address.startswith("testhrh1p"))
+            self.assertEqual(json.loads(store.path.read_text(encoding="utf-8"))["version"], 3)
+            with self.assertRaises(WalletError):
+                store.import_keypair("old", OLD_ED25519)
+
+    def test_old_ed25519_file_is_refused(self) -> None:
+        kp = OLD_ED25519
+        account = {"label": "old", "address": pubkey_to_address(kp.public_key_hex),
+                   "public_key_hex": kp.public_key_hex, "private_key_hex": kp.private_key_hex,
+                   "created_at": 0.0}
+        with tempfile.TemporaryDirectory() as tmp:
+            v1 = Path(tmp) / "v1.json"
+            v1.write_text(json.dumps({"coin": "haruhi", "accounts": [account]}), encoding="utf-8")
+            with self.assertRaises(WalletError):
+                WalletStore(v1)
+            v2 = Path(tmp) / "v2.json"
+            v2.write_text(json.dumps({"coin": "haruhi", "version": 2, "network": "regtest",
+                                      "mnemonic": ABANDON_12, "accounts": [dict(account, path="m/44'/1'/0'")]}),
+                          encoding="utf-8")
+            with self.assertRaisesRegex(WalletError, "restore"):
+                WalletStore(v2)
+            # The old seed phrase still works: it restores the post-quantum account of the same path.
+            restored = WalletStore(Path(tmp) / "new.json").restore(ABANDON_12)
+            self.assertEqual(restored[0].path, "m/44'/1'/0'")
+            self.assertTrue(is_valid_address(restored[0].address))
 
 
 if __name__ == "__main__":
