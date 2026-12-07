@@ -59,14 +59,33 @@ class Slip10Tests(unittest.TestCase):
         with self.assertRaises(ValueError):
             hd.parse_path("m/44'/1031'/0")
 
-    def test_account_key_is_hybrid_and_not_the_slip10_key(self) -> None:
+    def test_account_key_is_hybrid_and_not_the_slip10_ed25519_key(self) -> None:
+        from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+
         seed = bip39.mnemonic_to_seed(ABANDON_12)
         path = hd.account_path(1031, 0)
         kp = hd.derive_keypair(seed, path)
         self.assertEqual(len(kp.public_key), 32 + 1952)
         self.assertEqual(kp.private_key, hd.key_seed(seed, path))
-        self.assertNotEqual(kp.private_key, hd.derive_private_key(seed, path))
+        self.assertEqual(kp.private_key, hd.derive_private_key(seed, path))
+        # The Ed25519 half is not the key other SLIP-0010 software makes from the same path.
+        plain = Ed25519PrivateKey.from_private_bytes(kp.private_key).public_key().public_bytes_raw()
+        self.assertNotEqual(kp.public_key[:32], plain)
         self.assertEqual(hd.derive_keypair(seed, path), kp)  # same words, same key
+
+    def test_halves_come_from_the_seed_side_by_side(self) -> None:
+        # Each half's seed is its own tagged hash of the key seed; neither comes from the other.
+        import hashlib
+
+        from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+        from cryptography.hazmat.primitives.asymmetric.mldsa import MLDSA65PrivateKey
+
+        seed = bytes(range(32))
+        pub = generate_keypair(seed).public_key
+        ed = hashlib.sha256(b"haruhi-ed25519-v1|" + seed).digest()
+        ml = hashlib.sha256(b"haruhi-ml-dsa-65-v1|" + seed).digest()
+        self.assertEqual(pub[:32], Ed25519PrivateKey.from_private_bytes(ed).public_key().public_bytes_raw())
+        self.assertEqual(pub[32:], MLDSA65PrivateKey.from_seed_bytes(ml).public_key().public_bytes_raw())
 
     def test_coin_types_differ(self) -> None:
         seed = bip39.mnemonic_to_seed(ABANDON_12)

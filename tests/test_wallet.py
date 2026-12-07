@@ -59,10 +59,10 @@ class WalletTests(unittest.TestCase):
         # HTML wallet must match it too).
         kp = gen_kp(bytes(32))
         self.assertEqual(kp.public_key[:32].hex(), "af2e961465f039f8ad7978cadcb3bfb0694bfbe88e7c32b4ef1e725c64070a47")
-        # The ML-DSA-65 half is the FIPS 204 key of the seed itself.
+        # The ML-DSA-65 half is the FIPS 204 key of sha256("haruhi-ml-dsa-65-v1|" + seed).
         self.assertEqual(hashlib.sha256(kp.public_key[32:]).hexdigest(),
-                         "085ba380ff386dd52e42349c6eb88489d6058ea541a4e3fb0dce9a3fd1f7a911")
-        digest = "f0c1c1ac47d1091f4b58469027b807c6603131e29b13d50549f63b645e004e40"
+                         "b18b66c2e51ce0f8daa6d324828d0852826528e0e414d6beecdf835987572d05")
+        digest = "c872e0ea67c34fa89c25a6ab44224cbc47a770e0e76b297767f84c7d4a6c10dc"
         self.assertEqual(hashlib.sha256(kp.public_key).hexdigest(), digest)
         with mock.patch.dict(os.environ, {"NETWORK": "mainnet"}):
             addr = pubkey_to_address(kp.public_key_hex)

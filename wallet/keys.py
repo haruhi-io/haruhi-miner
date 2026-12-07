@@ -9,8 +9,10 @@ if both are. Forging one therefore takes breaking both schemes:
 * a flaw in lattice cryptography, which is much younger, would break ML-DSA
   but not Ed25519.
 
-One 32-byte seed makes both keys: the ML-DSA-65 key from the seed itself, the
-Ed25519 key from sha256("haruhi-ed25519-v1|" + seed).
+One 32-byte seed makes both keys, side by side: the ML-DSA-65 seed is
+sha256("haruhi-ml-dsa-65-v1|" + seed), the Ed25519 seed is
+sha256("haruhi-ed25519-v1|" + seed). Neither comes from the other, so a leak
+of one half's secret says nothing about the other half.
 
 Both halves sign "haruhi-sig-v1|" + sha256(public key) + message, where the
 public key is the whole pair. So neither half is a valid signature under any
@@ -37,6 +39,7 @@ SIGNATURE_BYTES = ED25519_SIGNATURE_BYTES + ML_DSA_SIGNATURE_BYTES
 PUBLIC_KEY_HEX = 2 * PUBLIC_KEY_BYTES
 SIGNATURE_HEX = 2 * SIGNATURE_BYTES
 
+_ML_DSA_65_SEED_DOMAIN = b"haruhi-ml-dsa-65-v1|"
 _ED25519_SEED_DOMAIN = b"haruhi-ed25519-v1|"
 _SIG_DOMAIN = b"haruhi-sig-v1|"
 
@@ -95,7 +98,7 @@ def _private_keys(seed: bytes):
     """(Ed25519 private key, ML-DSA-65 private key) of a 32-byte seed."""
     if len(seed) != SEED_BYTES:
         raise ValueError("a key seed is 32 bytes")
-    ml = _mldsa().MLDSA65PrivateKey.from_seed_bytes(seed)
+    ml = _mldsa().MLDSA65PrivateKey.from_seed_bytes(hashlib.sha256(_ML_DSA_65_SEED_DOMAIN + seed).digest())
     ed = _ed25519().Ed25519PrivateKey.from_private_bytes(hashlib.sha256(_ED25519_SEED_DOMAIN + seed).digest())
     return ed, ml
 

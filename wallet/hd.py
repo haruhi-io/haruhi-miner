@@ -7,10 +7,9 @@ break. Haruhi accounts use the BIP-44 layout m/44'/<coin_type>'/<account>'
 (one key per account), with coin_type from wallet.network: 1031 on mainnet,
 1 on testnet and regtest.
 
-The account's key seed is sha256("haruhi-ml-dsa-65-v1|" + those 32 bytes).
-It is the ML-DSA-65 seed, and wallet/keys.py makes the Ed25519 half from it
-with one more hash. The tag keeps both apart from the Ed25519 key other
-software would make from the same path.
+The account's key seed (its private key) is those 32 bytes. keys.py makes
+each half from it with its own tagged hash, so neither half's key is the
+Ed25519 key other software would make from the same path.
 """
 
 from __future__ import annotations
@@ -22,7 +21,6 @@ from wallet.keys import Keypair, generate_keypair
 
 HARDENED = 0x80000000
 _CURVE_KEY = b"ed25519 seed"
-_ML_DSA_65_DOMAIN = b"haruhi-ml-dsa-65-v1|"
 
 
 def master_key(seed: bytes) -> tuple[bytes, bytes]:
@@ -67,7 +65,7 @@ def account_path(coin_type: int, account: int) -> str:
 
 def key_seed(seed: bytes, path: str) -> bytes:
     """The 32-byte key seed (the private key) of the account at `path`."""
-    return hashlib.sha256(_ML_DSA_65_DOMAIN + derive_private_key(seed, path)).digest()
+    return derive_private_key(seed, path)
 
 
 def derive_keypair(seed: bytes, path: str) -> Keypair:
