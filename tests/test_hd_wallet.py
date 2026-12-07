@@ -150,7 +150,7 @@ class StoreV2Tests(unittest.TestCase):
             acct = store.create()
             self.assertEqual(len(store.keypair().public_key), 32 + 1952)
             self.assertTrue(acct.address.startswith("testhrh1p"))
-            self.assertEqual(json.loads(store.path.read_text(encoding="utf-8"))["version"], 3)
+            self.assertEqual(json.loads(store.path.read_text(encoding="utf-8"))["version"], 4)
             with self.assertRaises(WalletError):
                 store.import_keypair("old", OLD_ED25519)
 
@@ -170,6 +170,13 @@ class StoreV2Tests(unittest.TestCase):
                           encoding="utf-8")
             with self.assertRaisesRegex(WalletError, "restore"):
                 WalletStore(v2)
+            # Version 3: post-quantum keys from the old derivation, refused too.
+            v3 = Path(tmp) / "v3.json"
+            v3.write_text(json.dumps({"coin": "haruhi", "version": 3, "network": "regtest",
+                                      "mnemonic": ABANDON_12, "accounts": [dict(account, path="m/44'/1'/0'")]}),
+                          encoding="utf-8")
+            with self.assertRaisesRegex(WalletError, "side by side.*restore"):
+                WalletStore(v3)
             # The old seed phrase still works: it restores the post-quantum account of the same path.
             restored = WalletStore(Path(tmp) / "new.json").restore(ABANDON_12)
             self.assertEqual(restored[0].path, "m/44'/1'/0'")

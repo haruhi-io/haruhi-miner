@@ -6,10 +6,12 @@ wallet/hd.py), so the 24 words alone restore every derived account. Keys
 imported with `import_keypair` are kept as "imported": the seed phrase does
 NOT restore those.
 
-File version 3. Files from versions 1 and 2 hold Ed25519 keys, which the
-chain no longer accepts; they are refused with a message saying so. A
-version 2 seed phrase still works: `restore` it into a new file to get the
-post-quantum accounts of the same paths.
+File version 4. Files from versions 1 and 2 hold Ed25519 keys, which the
+chain no longer accepts. Version 3 files hold post-quantum keys from before
+the two halves were derived side by side: their saved private keys no longer
+give their saved public keys. All of them are refused with a message saying
+so. Their seed phrase still works: `restore` it into a new file to get the
+current accounts of the same paths.
 
 A wallet belongs to one network (wallet/network.py). Opening it with a
 different NETWORK is refused, so testnet keys never end up making mainnet
@@ -27,7 +29,7 @@ from wallet import bip39, hd, network
 from wallet.address import is_valid_address, pubkey_to_address
 from wallet.keys import KEY_ALGO, Keypair, is_public_key_hex
 
-FILE_VERSION = 3
+FILE_VERSION = 4
 
 
 class WalletError(ValueError):
@@ -68,10 +70,17 @@ class WalletStore:
                     f"set NETWORK={saved_net} or use another wallet file"
                 )
         accounts = [WalletAccount(**a) for a in raw.get("accounts", [])]
-        if int(raw.get("version", 1)) < FILE_VERSION and accounts:
+        version = int(raw.get("version", 1))
+        if version < FILE_VERSION and accounts:
+            why = (
+                f"is an old wallet file with Ed25519 keys. Haruhi now uses post-quantum "
+                f"({KEY_ALGO}) keys and addresses, and the old ones are not valid any more."
+                if version < 3
+                else "was made before the two halves of a key were derived side by side "
+                "(haruhi-wallet 0.2.0), so its saved keys no longer match its addresses."
+            )
             raise WalletError(
-                f"{self.path} is an old wallet file with Ed25519 keys. Haruhi now uses post-quantum "
-                f"({KEY_ALGO}) keys and addresses, and the old ones are not valid any more. "
+                f"{self.path} {why} "
                 "Create a new wallet file"
                 + (", or `restore` this file's seed phrase into one." if raw.get("mnemonic") else ".")
             )
