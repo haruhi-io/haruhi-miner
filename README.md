@@ -75,6 +75,16 @@ The top of the dashboard is an **Ask** box. It pays for a question from your pay
 
 You pay for the full answer length you chose, even when the answer is shorter, so pick the shortest length that fits. One question runs at a time.
 
+**How long an answer takes.** Answers don't stream yet: the page shows the whole answer once validators have checked it. Measured on the testnet in December 2026, asked from a home miner and answered on a 12-core workstation:
+
+| Question | Model | Answer | Time |
+|---|---|---|---|
+| A one-line puzzle | Qwen3-8B | 12 tokens | 3 s |
+| Summarize an email into bullet points | Qwen3-8B | ~165 tokens | 20–24 s |
+| The same email | gpt-oss-120b | 100 tokens | 30 s |
+
+Getting a price takes about half a second. gpt-oss-120b reasons before it answers, so give it the Medium length or longer, or the answer may be cut off.
+
 ### Spending limits
 
 Open **Spending limits** under the Ask box to set:
