@@ -65,6 +65,31 @@ Open **http://127.0.0.1:8765** in a browser on the same computer. It shows wheth
 
 The `-p 127.0.0.1:…` part keeps the dashboard private to your computer. Don't change it to `-p 8765:8765`: that would let other machines on your network open it, and the page can show your seed phrase.
 
+## Spend your coins: the Ask page
+
+The top of the dashboard is an **Ask** box. It pays for a question from your payout wallet, so the coins your computer earned buy answers from any model on the network, including ones too big for your machine.
+
+1. Type a question, or paste text to summarize, translate or explain. Pick a model and an answer length. The page shows an estimated price.
+2. Press **Get price**. The gateway picks a miner and quotes the exact price; nothing is signed yet. The quote is held for about 100 seconds.
+3. Press **Pay & ask**. Your wallet signs that exact payment, and the answer appears with what you paid, which miner answered, and whether its proof checked out. Validators check the answer first: if they reject it, nothing is charged.
+
+You pay for the full answer length you chose, even when the answer is shorter, so pick the shortest length that fits. One question runs at a time.
+
+### Spending limits
+
+Open **Spending limits** under the Ask box to set:
+
+| Limit | Default | What it does |
+|---|---|---|
+| Most per question | 100 HRH | The wallet won't sign a quote above this |
+| Most per 24 hours | 500 HRH | The total of everything you paid in the last 24 hours, counted on a rolling window |
+
+The limits are checked when you ask for a price and again when you pay, so lowering a limit also blocks a quote you already have. They are saved in the volume (`/data/ask.json`) and survive restarts and updates. Set a limit to 0 to stop all spending.
+
+Only the amounts you spend are written to disk (`/data/ask_spend.jsonl`, to enforce the daily limit). Your questions and answers are kept in memory for the page and are gone when the miner restarts.
+
+The Ask box only works when the payout key is in the miner's volume. If you set `MINER_ADDRESS` to an address from another wallet, the page says it can't pay. Add `-e ASK=0` to the start command to turn the Ask box off entirely.
+
 ## Keep your coins
 
 Your wallet's private key lives in the `haruhi-miner` Docker volume. Back it up:
@@ -88,6 +113,7 @@ Add any of these to the `docker run` command as `-e NAME=value`. Threads, batch 
 | `MINER_ADDRESS` | (new wallet) | Pay rewards to this address |
 | `MINER_RAM_GB` | detected | RAM to advertise. Can only lower the detected amount |
 | `DASHBOARD` | 1 | Set to 0 to turn the dashboard off |
+| `ASK` | 1 | Set to 0 to turn the Ask box (paying for questions from this wallet) off |
 
 ## Check your balance
 
