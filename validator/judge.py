@@ -12,8 +12,14 @@ What it does not do any more: penalize an answer for being short or for not
 repeating the prompt's words. "Red.", "391", a haiku or a Japanese
 translation is a correct answer. Words count in any script.
 
-Known limit: a short, on-topic non-answer ("Sure, here it is.") passes. Only
-re-running the job catches that.
+An echo is an answer that reproduces most of the prompt with almost nothing
+new. Reusing the prompt's words is not an echo: a faithful summary or a quote
+of one clause uses the prompt's own words but covers only part of it, and
+passes (it used to fail when fewer than 15% of its words were new).
+
+Known limits: a short, on-topic non-answer ("Sure, here it is.") passes, and
+so does a verbatim copy of under 60% of a long prompt. Only re-running the
+job catches those.
 """
 
 from __future__ import annotations
@@ -38,6 +44,8 @@ _CANNED_MIN_CHARS = 80  # shorter answers repeat honestly ("Paris.", "Yes.")
 # Short creative answers often share no word with the prompt (a story "about a
 # migrating bird" that only says "swallow"); live testnet rejected one at 60.
 _OFF_TOPIC_MIN_WORDS = 150
+_ECHO_NEW_MAX = 0.15      # an echo adds fewer than this share of new words...
+_ECHO_COVERAGE_MIN = 0.6  # ...and reproduces at least this share of the prompt's word trigrams
 
 
 def _tokenize(text: str) -> list[str]:
@@ -46,6 +54,17 @@ def _tokenize(text: str) -> list[str]:
 
 def _content(words: list[str]) -> set[str]:
     return {w for w in words if w not in _STOP and not w.isdigit()}
+
+
+def _coverage(prompt_words: list[str], words: list[str], n: int = 3) -> float:
+    """Share of the prompt's word n-grams that also appear in the answer: how
+    much of the prompt the answer reproduces, in its own order."""
+    n = min(n, len(prompt_words))
+    if n == 0:
+        return 0.0
+    grams = [tuple(prompt_words[i:i + n]) for i in range(len(prompt_words) - n + 1)]
+    have = {tuple(words[i:i + n]) for i in range(len(words) - n + 1)}
+    return sum(1 for g in grams if g in have) / len(grams)
 
 
 def _user_text(prompt: str) -> str:
@@ -259,7 +278,7 @@ class JudgeValidator:
 
         if p_words and len(words) >= 3 and len(words) <= 1.5 * len(p_words):
             new = sum(1 for w in words if w not in p_set)
-            if new / len(words) < 0.15:
+            if new / len(words) < _ECHO_NEW_MAX and _coverage(p_words, words) >= _ECHO_COVERAGE_MIN:
                 score -= 0.6
                 reasons.append("echoes the prompt")
 

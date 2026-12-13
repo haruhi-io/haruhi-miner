@@ -38,6 +38,11 @@ class FakeNetwork:
         self.price = price_atoms
         self.tamper: str | None = None      # "prompt": the gateway swaps the prompt
         self.run_fails = False
+        self.run_status = 422
+        self.run_message = "validators rejected the answer; nothing was spent"
+        self.prepare_error: tuple[int, dict] | None = None
+        self.tokens = 6
+        self.offers = [{"payout_address": miner_address, "models": [{"model_id": "pouw-cpu-8b"}]}]
         self.jobs: dict[str, dict] = {}
         self.ran: list[dict] = []
 
@@ -59,13 +64,19 @@ class FakeNetwork:
                                                "min_price_atoms_per_1k_tokens": 300 * COIN}},
                 {"id": "gpt-oss-120b", "pouw": {"available": False, "work_weight": 11,
                                                 "min_price_atoms_per_1k_tokens": 100 * COIN}},
+                {"id": "tinyllama-1.1b-q4", "pouw": {"available": True, "work_weight": 1,
+                                                     "min_price_atoms_per_1k_tokens": 100 * COIN}},
             ]})
+        if url == f"{GW}/v1/capacity":
+            return FakeResponse(200, {"offers": self.offers})
         if url == f"{CHAIN}/health":
             return FakeResponse(200, {"height": 500})
         raise AssertionError(f"unexpected GET {url}")
 
     def post(self, url: str, json=None):
         if url == f"{GW}/v1/jobs":
+            if self.prepare_error:
+                return FakeResponse(*self.prepare_error)
             from proto.schemas import ChatMessage, prompt_from_messages
 
             prompt = prompt_from_messages([ChatMessage(**m) for m in json["messages"]])
@@ -91,11 +102,11 @@ class FakeNetwork:
             return FakeResponse(200, out)
         if url.startswith(f"{GW}/v1/jobs/") and url.endswith("/run"):
             if self.run_fails:
-                return FakeResponse(502, {"detail": {"message": "validators rejected the answer"}})
+                return FakeResponse(self.run_status, {"detail": self.run_message})
             self.ran.append(json["payment"])
             return FakeResponse(200, {
                 "choices": [{"message": {"role": "assistant", "content": "Useful work, not hashing."}}],
-                "usage": {"completion_tokens": 6},
+                "usage": {"completion_tokens": self.tokens},
                 "pouw": {"miner_id": "m-1234567890abcdef", "charged_atoms": self.price,
                          "payment_txid": json["payment"]["txid"]},
             })
@@ -134,7 +145,7 @@ class AskServiceTests(unittest.TestCase):
     def test_status_lists_only_live_models_with_estimates(self) -> None:
         st = self.svc.status()
         self.assertTrue(st["enabled"])
-        self.assertEqual([m["id"] for m in st["models"]], ["pouw-cpu-8b"])
+        self.assertEqual([m["id"] for m in st["models"]], ["pouw-cpu-8b", "tinyllama-1.1b-q4"])
         # 300 HRH per 1k tokens (weight already in) x 250 tokens; not multiplied by the weight again
         self.assertAlmostEqual(st["models"][0]["estimate"]["250"], 75.0)
         self.assertEqual(st["limits"], ask.DEFAULT_LIMITS)
@@ -203,9 +214,44 @@ class AskServiceTests(unittest.TestCase):
         self.net.run_fails = True
         with self.assertRaises(ask.AskError) as cm:
             self.svc.pay({"job_id": self.quote()["job_id"]})
-        self.assertIn("Nothing was charged", str(cm.exception))
+        self.assertIn("validators rejected the answer, so you weren't charged", str(cm.exception))
+        self.assertNotIn("422", str(cm.exception))
         self.assertEqual(self.svc.spent_24h_atoms(), 0)
         self.assertFalse(self.svc.status()["busy"])
+
+    def test_model_only_this_miner_serves_is_flagged_and_refused(self) -> None:
+        self.net.offers.append({"payout_address": self.addr, "models": [{"model_id": "tinyllama-1.1b-q4"}]})
+        flags = {m["id"]: m["self_only"] for m in self.svc.status()["models"]}
+        self.assertEqual(flags, {"pouw-cpu-8b": False, "tinyllama-1.1b-q4": True})
+        with self.assertRaises(ask.AskError) as cm:
+            self.quote(model="tinyllama-1.1b-q4")
+        self.assertIn("can't pay itself", str(cm.exception))
+        self.assertEqual(self.net.jobs, {})  # refused before asking the gateway
+
+    def test_gateway_self_payment_refusal_reads_plainly(self) -> None:
+        self.net.prepare_error = (409, {"detail": "the chosen miner pays out to your own address; "
+                                                  "the chain refuses a transfer to yourself"})
+        with self.assertRaises(ask.AskError) as cm:
+            self.quote()
+        self.assertEqual(str(cm.exception), ask.SELF_ONLY)
+
+    def test_busy_network_and_unknown_errors_read_plainly(self) -> None:
+        self.net.run_fails, self.net.run_status = True, 503
+        self.net.run_message = {"error": "miner_busy", "message": "miner queue full; refunded, retry shortly"}
+        with self.assertRaises(ask.AskError) as cm:
+            self.svc.pay({"job_id": self.quote()["job_id"]})
+        self.assertEqual(str(cm.exception), "The network is busy right now (miner queue full). "
+                                            "Try again in a minute. You weren't charged.")
+        self.net.prepare_error = (400, {"detail": "prompt too long for this model"})
+        with self.assertRaises(ask.AskError) as cm:
+            self.quote()
+        self.assertEqual(str(cm.exception), "The gateway refused (400): prompt too long for this model.")
+
+    def test_answer_at_the_length_limit_is_flagged(self) -> None:
+        self.net.tokens = 100
+        self.assertTrue(self.svc.pay({"job_id": self.quote(max_tokens=100)["job_id"]})["cut_off"])
+        self.net.tokens = 40
+        self.assertFalse(self.svc.pay({"job_id": self.quote(max_tokens=100)["job_id"]})["cut_off"])
 
     def test_bad_input(self) -> None:
         for kw in ({"prompt": ""}, {"prompt": "x" * (ask.MAX_PROMPT_CHARS + 1)}, {"max_tokens": 7},

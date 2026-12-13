@@ -484,10 +484,17 @@ const MODEL_NAMES={"pouw-cpu-8b":"Qwen3-8B","gpt-oss-120b":"gpt-oss-120b (large)
 const LEN_NAMES={100:"Short (~75 words)",250:"Medium (~190 words)",500:"Long (~375 words)",1000:"Very long (~750 words)"};
 const hrh=x=>x==null?"?":(+x).toLocaleString(undefined,{maximumFractionDigits:2})+" HRH";
 let ask=null,quote=null,qtimer=null;
+const THINKS={"gpt-oss-120b":250};  // models that reason before answering: shorter limits cut the answer off
 function estimate(){if(!ask)return;const m=ask.models.find(x=>x.id===$("amodel").value);
- $("aest").textContent=m?"about "+hrh(m.estimate[$("alen").value])+" (you pay for the full length, even if the answer is shorter)":""}
+ if(!m){$("aest").textContent="";return}
+ if(m.self_only){$("aest").innerHTML='<span class="warn">'+esc(SELF_ONLY_TEXT)+'</span>';$("aquote").disabled=true;return}
+ $("aquote").disabled=false;
+ let t="about "+hrh(m.estimate[$("alen").value])+" (you pay for the full length, even if the answer is shorter)";
+ if(THINKS[m.id]&&+$("alen").value<THINKS[m.id])t+=". This model thinks before it answers, so short lengths often cut the answer off: Medium or longer is safer.";
+ $("aest").textContent=t}
+const SELF_ONLY_TEXT="Only your own miner serves this model right now, and a wallet can't pay itself. Pick another model.";
 function renderHistory(h){$("ahist").innerHTML=h.map(e=>'<div class="qa"><div class="q">'+esc(e.prompt)+'</div><div class="a">'+esc(e.answer)+'</div>'+
- '<p class="note">'+esc(MODEL_NAMES[e.model]||e.model)+' on '+esc(e.miner_id)+' &middot; paid '+esc(hrh(e.paid))+' &middot; '+esc(e.seconds)+' s &middot; '+
+ (e.cut_off?'<p class="note warn">The answer hit the length limit and may be cut off. Ask again with a longer length.</p>':'')+'<p class="note">'+esc(MODEL_NAMES[e.model]||e.model)+' on '+esc(e.miner_id)+' &middot; paid '+esc(hrh(e.paid))+' &middot; '+esc(e.seconds)+' s &middot; '+
  (e.verified?'<span style="color:var(--ok)">proof checked</span>':'<span class="warn">proof problems: '+esc(e.problems.join("; "))+'</span>')+
  ' &middot; <code title="payment">'+esc(String(e.txid).slice(0,12))+'…</code></p></div>').join("")}
 async function loadAsk(first){let a;try{const r=await fetch("/api/ask");if(r.status===404){$("askcard").hidden=true;return}a=await r.json()}catch(e){return}
@@ -497,8 +504,8 @@ async function loadAsk(first){let a;try{const r=await fetch("/api/ask");if(r.sta
  if(first){$("lq").value=a.limits.max_per_question;$("ld").value=a.limits.max_per_day;
   $("alen").innerHTML=a.token_choices.map(n=>'<option value="'+n+'"'+(n===250?' selected':'')+'>'+esc(LEN_NAMES[n]||n+" tokens")+'</option>').join("")}
  const keep=$("amodel").value;
- $("amodel").innerHTML=a.models.map(m=>'<option value="'+esc(m.id)+'">'+esc(MODEL_NAMES[m.id]||m.id)+'</option>').join("");
- if(a.models.some(m=>m.id===keep))$("amodel").value=keep;else{const d=a.models.find(m=>m.default);if(d)$("amodel").value=d.id}
+ $("amodel").innerHTML=a.models.map(m=>'<option value="'+esc(m.id)+'">'+esc(MODEL_NAMES[m.id]||m.id)+(m.self_only?' (only your miner serves it)':'')+'</option>').join("");
+ if(a.models.some(m=>m.id===keep&&!m.self_only))$("amodel").value=keep;else{const d=a.models.find(m=>m.default&&!m.self_only)||a.models.find(m=>!m.self_only);if(d)$("amodel").value=d.id}
  if(!a.models.length)$("aerr").textContent=a.models_error||"No model is being served right now.";
  renderHistory(a.history);estimate()}
 function showQuote(q){quote=q;$("aconfirm").hidden=false;$("aquote").hidden=true;
@@ -506,7 +513,7 @@ function showQuote(q){quote=q;$("aconfirm").hidden=false;$("aquote").hidden=true
  let left=Math.floor(q.expires_in);clearInterval(qtimer);
  const t=()=>{$("acount").textContent="price held for "+left+" s";if(left--<=0){clearInterval(qtimer);resetAsk();$("aerr").textContent="The price expired. Get a new one."}};t();qtimer=setInterval(t,1000)}
 function resetAsk(){quote=null;clearInterval(qtimer);$("aconfirm").hidden=true;$("aquote").hidden=false;$("await").hidden=true;
- ["aquote","apay","q","amodel","alen"].forEach(id=>$(id).disabled=false)}
+ ["aquote","apay","q","amodel","alen"].forEach(id=>$(id).disabled=false);estimate()}
 $("amodel").onchange=estimate;$("alen").onchange=estimate;
 $("aquote").onclick=async()=>{$("aerr").textContent="";$("aquote").disabled=true;
  try{showQuote(await post("/api/ask/quote",{prompt:$("q").value,model:$("amodel").value,max_tokens:+$("alen").value}))}

@@ -160,6 +160,14 @@ class AskService:
             r = c.get(f"{self.gateway}/v1/models")
             r.raise_for_status()
             body = r.json()
+            try:
+                offers = c.get(f"{self.gateway}/v1/capacity").json().get("offers", [])
+            except Exception:  # noqa: BLE001 - only used to label models
+                offers = None
+        servers: dict[str, set[str]] = {}
+        for o in offers or []:
+            for m in o.get("models") or []:
+                servers.setdefault(m.get("model_id"), set()).add(o.get("payout_address") or "")
         out = []
         for m in body.get("data", []):
             p = m.get("pouw") or {}
@@ -169,6 +177,8 @@ class AskService:
             per_1k = int(p.get("min_price_atoms_per_1k_tokens") or 0)
             out.append({"id": m["id"], "description": p.get("description", ""),
                         "default": m["id"] == body.get("default_model"),
+                        # A wallet can't pay itself: if only this miner serves the model, it can't be asked.
+                        "self_only": offers is not None and servers.get(m["id"], set()) == {self.address},
                         "estimate": {str(n): per_1k * n / 1000 / ATOMS_PER_COIN for n in TOKEN_CHOICES}})
         with self._lock:
             self._models, self._models_at = out, self._now()
@@ -217,8 +227,11 @@ class AskService:
         if max_tokens not in TOKEN_CHOICES:
             raise AskError(f"answer length must be one of {list(TOKEN_CHOICES)} tokens")
         model = str(body.get("model") or "")
-        if model not in {m["id"] for m in self.models()}:
+        live = {m["id"]: m for m in self.models()}
+        if model not in live:
             raise AskError(f"{model or 'that model'} isn't being served right now")
+        if live[model].get("self_only"):
+            raise AskError(SELF_ONLY)
         if self._busy:
             raise AskError("a question is still running; wait for its answer", 409)
         cap = self._cap_atoms()
@@ -239,7 +252,7 @@ class AskService:
                                 max_tokens=max_tokens, temperature=TEMPERATURE, max_atoms=cap,
                                 job_id=job_id, tip_height=tip)
         except GatewayError as exc:
-            raise AskError(_gateway_message(exc), 402 if exc.status == 402 else 502) from None
+            raise AskError(_gateway_message(exc, paying=False), 402 if exc.status == 402 else 502) from None
         except SelfPayRefused as exc:
             raise AskError(str(exc), 409) from None
         except httpx.HTTPError as exc:
@@ -291,7 +304,7 @@ class AskService:
                     problems = verify_answer(out, q["_prepared"]["job_commitment"], self.chain_url, c,
                                              seed_height=q["_prepared"]["job"].get("seed_height"))
             except GatewayError as exc:
-                raise AskError(_gateway_message(exc) + " Nothing was charged.", 502) from None
+                raise AskError(_gateway_message(exc, paying=True), 502) from None
             except httpx.HTTPError as exc:
                 raise AskError(f"lost the gateway while waiting ({type(exc).__name__}). If the answer "
                                "passed, the payment still lands; check your balance.", 502) from None
@@ -306,7 +319,9 @@ class AskService:
                 "txid": txid, "seconds": round(self._now() - started, 1),
                 "verified": not problems, "problems": problems,
                 "tokens": (out.get("usage") or {}).get("completion_tokens"),
+                "max_tokens": q["max_tokens"],
             }
+            entry["cut_off"] = entry["tokens"] is not None and entry["tokens"] >= q["max_tokens"]
             with self._lock:
                 self._history = ([entry] + self._history)[:HISTORY]
             return entry
@@ -315,13 +330,40 @@ class AskService:
                 self._busy = False
 
 
-def _gateway_message(exc: Exception) -> str:
+SELF_ONLY = ("Only your own miner serves this model right now, and a wallet can't pay itself. "
+             "Pick another model.")
+NOT_CHARGED = " You weren't charged."
+
+
+def _gateway_message(exc: Exception, paying: bool) -> str:
+    """The gateway's refusal as a sentence for the page. `paying`: it came after
+    the payment was signed (a failed job is never charged: the hold is released)."""
     body = getattr(exc, "body", None)
     detail = body.get("detail", body) if isinstance(body, dict) else body
+    code = ""
     if isinstance(detail, dict):
-        detail = detail.get("message") or detail.get("error") or detail
-    status = getattr(exc, "status", "?")
-    return f"The gateway said no ({status}): {detail}"
+        code = str(detail.get("error") or "")
+        detail = detail.get("message") or code or detail
+    msg = str(detail or "").strip()
+    for tail in ("; refunded, retry shortly", "; refunded", "; nothing was spent"):
+        if msg.endswith(tail):
+            msg = msg[: -len(tail)]
+    status = getattr(exc, "status", 0)
+    after = NOT_CHARGED if paying else ""
+    if "your own address" in msg or "to yourself" in msg:
+        return SELF_ONLY
+    if status == 422 and paying:
+        return ("The validators rejected the answer, so you weren't charged. This can happen to a correct "
+                "answer too; try again, or rephrase the question.")
+    if code == "payer_busy" or "already" in msg and "running" in msg:
+        return "Your wallet already has a question running. Wait for its answer, then ask again." + after
+    if status == 503 or code in ("miner_busy", "validators_unavailable", "busy"):
+        return f"The network is busy right now ({msg}). Try again in a minute." + after
+    if status == 402:
+        return f"The payment couldn't go through: {msg}." + after
+    if status == 404 and code == "unknown_job":
+        return "The gateway no longer holds that price (it keeps one for 2 minutes). Get a new price." + after
+    return f"The gateway refused ({status}): {msg}." + after
 
 
 def from_env(*, gateway: str, chain_url: str, payout_address: str, wallet_path: Path | None,
