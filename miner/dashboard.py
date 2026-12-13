@@ -15,7 +15,9 @@ POST must be JSON from this page's own origin, which defeats cross-site
 requests from other pages open in your browser.
 
 Env: DASHBOARD=0 turns it off; DASHBOARD_HOST, DASHBOARD_PORT (default 8765);
-CHAIN_URL (default GATEWAY_URL + /chain) for the balance.
+CHAIN_URL (default GATEWAY_URL + /chain) for the balance; EXPLORER_URL
+(default https://haruhi.io/explorer, "off" hides the link) for the block
+explorer page of the payout address.
 """
 
 from __future__ import annotations
@@ -112,6 +114,26 @@ def _offered_ram_gb() -> float:
     return _detect_ram_gb()
 
 
+DEFAULT_EXPLORER_URL = "https://haruhi.io/explorer"
+
+
+def explorer_link(address: str, base: str | None = None) -> str | None:
+    """The block explorer page for a payout address, or None.
+
+    testhrh1… addresses live on the testnet explorer, haruhi1… on mainnet."""
+    base = (os.getenv("EXPLORER_URL", DEFAULT_EXPLORER_URL) if base is None else base).strip().rstrip("/")
+    if not base or base.lower() == "off" or not base.startswith(("https://", "http://")):
+        return None
+    a = address.strip().lower()
+    if a.startswith("testhrh1"):
+        net = "testnet"
+    elif a.startswith("haruhi1"):
+        net = "mainnet"
+    else:
+        return None
+    return f"{base}/{net}/address/{a}"
+
+
 class MinerState:
     """What the page shows, read live from the running miner."""
 
@@ -200,6 +222,7 @@ class MinerState:
             "last_job_age_s": None if not getattr(p, "last_job_at", None) else round(now - p.last_job_at),
             "uptime_s": round(now - self.started_at),
             "payout_address": self.payout_address,
+            "explorer_url": explorer_link(self.payout_address),
             "balance": self.balance(),
             "has_seed": self._wallet_has_seed(),
             "wallet_path": str(self.wallet_path) if self.wallet_path else None,
@@ -427,6 +450,7 @@ summary{cursor:pointer;color:var(--mute);margin-top:14px}
   <p class="note"><a id="flink" target="_blank" rel="noopener">Open the full checklist and drills</a></p></section>
  <section class="card wide"><h2>Payout wallet</h2>
   <div class="row"><span>Address</span><span><code id="addr"></code></span></div>
+  <p class="note" id="xbox" hidden><a id="xlink" target="_blank" rel="noopener noreferrer">View this address on the block explorer</a> &middot; balance, payouts and every transaction</p>
   <div class="row"><span>Wallet file</span><span><code id="wpath"></code></span></div>
   <div id="seedbox"><button id="showseed">Show seed phrase</button>
   <p class="note">The seed phrase restores this wallet. Write it down on paper and keep it offline. Anyone who sees it can spend your coins.</p>
@@ -468,7 +492,7 @@ async function refresh(){let s;try{s=await (await fetch("/api/status")).json()}c
  $("balerr").textContent=b.error||"";$("done").textContent=s.jobs_done;$("failed").textContent=s.jobs_failed;$("lastjob").textContent=ago(s.last_job_age_s);
  $("model").textContent=s.model_id;$("backend").textContent=s.backend;
  $("rthreads").textContent=s.running.n_threads;$("rslots").textContent=s.running.n_parallel;$("rram").textContent=s.running.ram_gb?s.running.ram_gb+" GB":"–";
- $("addr").textContent=s.payout_address;$("wpath").textContent=s.wallet_path||"external address (MINER_ADDRESS)";
+ $("addr").textContent=s.payout_address;$("xbox").hidden=!s.explorer_url;if(s.explorer_url)$("xlink").href=s.explorer_url;$("wpath").textContent=s.wallet_path||"external address (MINER_ADDRESS)";
  $("seedbox").style.display=s.has_seed?"":"none";
  $("setnote").textContent=s.restart_needed?"Saved settings differ from what is running: restart the miner to apply.":"Changes apply when the miner restarts.";
  renderFrontier(s.frontier);

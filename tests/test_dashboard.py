@@ -115,6 +115,16 @@ class ServerTests(unittest.TestCase):
         self.assertEqual(s["payout_address"], self.addr)
         self.assertTrue(s["has_seed"])
         self.assertNotIn(self.seed, raw.decode())  # the seed is never in status
+        self.assertIn(b'id="xlink"', page)
+        self.assertEqual(s["explorer_url"], dashboard.explorer_link(self.addr))
+
+    def test_explorer_link(self) -> None:
+        base = "https://haruhi.io/explorer"
+        self.assertEqual(dashboard.explorer_link("testhrh1abc", base), base + "/testnet/address/testhrh1abc")
+        self.assertEqual(dashboard.explorer_link("HARUHI1ABC", base + "/"), base + "/mainnet/address/haruhi1abc")
+        self.assertIsNone(dashboard.explorer_link("bc1qabc", base))
+        self.assertIsNone(dashboard.explorer_link("testhrh1abc", "off"))
+        self.assertIsNone(dashboard.explorer_link("testhrh1abc", "javascript:alert(1)"))
 
     def test_balance_is_cached_and_survives_errors(self) -> None:
         self.req("GET", "/api/status")

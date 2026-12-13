@@ -156,6 +156,10 @@ Your miner connects out to the gateway and asks for work, so nothing needs to re
 
 At launch the founder's machine does most of the mining and most of the judging. That share is published, and it shrinks as more miners join.
 
+## Questions
+
+Ask on the [Haruhi Discord](https://discord.gg/dZjz75ezJc). It's also where testnet resets and updates are announced.
+
 ## About this repository
 
 This is the miner's code, published so you can read what you run. It is copied from the Haruhi node repository by a sync script, so please open issues here rather than pull requests against the copied folders.
