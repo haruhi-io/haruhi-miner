@@ -555,10 +555,13 @@ class MinerWorker:
             f.unlink(missing_ok=True)
 
     def _settle(self, job_id: str) -> None:
+        """The check window is over: drop the trace (it holds the answer's
+        tokens, GO-LIVE 1.9) and keep only the job id, so it can't run twice."""
         with self._trace_lock:
             rec = self._traces.get(job_id)
             if rec is not None:
                 rec["settled"] = True
+                rec["trace"] = None
         self._forget_file(job_id)
 
     def _load_traces(self) -> None:

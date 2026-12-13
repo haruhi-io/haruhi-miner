@@ -72,6 +72,27 @@ class RewardLedger:
             ).fetchone()
             return int(row["h"]) + 1
 
+    def prune_escrow(self, older_than_s: float) -> int:
+        """Forget escrow rows (who paid for which job) older than this (GO-LIVE 1.9)."""
+        with self._lock:
+            cur = self._connect().execute("DELETE FROM escrow WHERE created_at < ?", (time.time() - older_than_s,))
+            self._connect().commit()
+            return cur.rowcount
+
+    def scrub_requesters(self, to_id) -> int:
+        """Replace any stored requester that isn't already an id with `to_id(requester)`.
+        Older gateways stored the API key itself here."""
+        with self._lock:
+            conn = self._connect()
+            rows = conn.execute("SELECT DISTINCT requester FROM escrow").fetchall()
+            n = 0
+            for (req,) in rows:
+                new = to_id(req)
+                if new != req:
+                    n += conn.execute("UPDATE escrow SET requester = ? WHERE requester = ?", (new, req)).rowcount
+            conn.commit()
+            return n
+
     def lock_escrow(self, job_id: str, requester: str, atoms: int) -> None:
         with self._lock:
             self._connect().execute(
