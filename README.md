@@ -35,6 +35,30 @@ When you see `connected to https://gateway.haruhi.io as m-…`, you're mining.
 
 Prefer Compose? `docker compose up -d` in this folder does the same.
 
+## On Windows
+
+The miner runs in Docker Desktop on 64-bit Intel or AMD Windows PCs (the image is x64 only, so Arm-based Windows PCs aren't supported).
+
+1. Install [Docker Desktop](https://www.docker.com/products/docker-desktop/) with its default WSL 2 backend, start it, and wait until it says the engine is running. In its settings, turn on **Start Docker Desktop when you sign in**: the miner only runs while Docker Desktop does.
+2. Open PowerShell and run the start command on one line. PowerShell doesn't understand the `\` line breaks above:
+
+   ```powershell
+   docker run -d --name haruhi-miner --restart unless-stopped -p 127.0.0.1:8765:8765 -v haruhi-miner:/data ghcr.io/haruhi-io/haruhi-miner:latest
+   ```
+
+3. `docker logs -f haruhi-miner` and the dashboard work the same as on other systems.
+4. For the balance check below, type `curl.exe`, not `curl`. In Windows PowerShell, `curl` is another command.
+5. To stop or update, run the commands below one at a time. Windows PowerShell doesn't accept `&&`.
+
+**RAM.** Docker Desktop runs containers inside WSL 2, which gets only part of your RAM (by default half of it), and the miner sees only that part. That's enough for the default model. For the 8B or 120B model, give WSL more: create a file named `.wslconfig` in your user folder (`C:\Users\<you>`) containing
+
+```ini
+[wsl2]
+memory=24GB
+```
+
+with the amount you want to offer, run `wsl --shutdown` in PowerShell, then start Docker Desktop again.
+
 ## Your dashboard
 
 Open **http://127.0.0.1:8765** in a browser on the same computer. It shows whether you're connected, your model, jobs done, coins earned and your payout address. It can also show your wallet's seed phrase for backup, and has sliders for CPU threads, batch slots and the RAM you offer. Settings are saved in the volume and apply when you press **Restart miner**.
