@@ -158,7 +158,7 @@ At launch the founder's machine does most of the mining and most of the judging.
 
 ## Questions
 
-Ask on the [Haruhi Discord](https://discord.gg/dZjz75ezJc). It's also where testnet resets and updates are announced.
+Ask on the [Haruhi Discord](https://discord.gg/3xyjzrzSRB). It's also where testnet resets and updates are announced.
 
 ## About this repository
 
