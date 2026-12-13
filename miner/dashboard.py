@@ -139,6 +139,7 @@ class MinerState:
         self._balance: dict[str, Any] = {}
         self._balance_at = 0.0
         self._lock = threading.Lock()
+        self.ask: Any = None  # miner.ask.AskService, set by the launcher when the Ask page is on
 
     def balance(self) -> dict[str, Any]:
         """Payout address balance from the chain, cached for 30 s."""
@@ -273,13 +274,41 @@ def make_handler(state: MinerState, restart: Callable[[], None]) -> type[BaseHTT
                 return self._send(200, PAGE.encode(), "text/html; charset=utf-8")
             if self.path == "/api/status":
                 return self._json(200, state.status())
+            if self.path == "/api/ask":
+                if state.ask is None:
+                    return self._json(404, {"error": "the Ask page is off (ASK=0)"})
+                return self._json(200, state.ask.status())
             self._send(404, b"not found", "text/plain")
+
+        def _ask_post(self, action: str, body: Any) -> None:
+            from miner.ask import AskError, save_limits, validate_limits
+
+            ask = state.ask
+            if ask is None:
+                return self._json(404, {"error": "the Ask page is off (ASK=0)"})
+            try:
+                if action == "quote":
+                    return self._json(200, ask.quote(body))
+                if action == "pay":
+                    return self._json(200, ask.pay(body))
+                if action == "cancel":
+                    ask.cancel()
+                    return self._json(200, {"cancelled": True})
+                if action == "limits":
+                    return self._json(200, {"limits": save_limits(state.data_dir, validate_limits(body))})
+            except AskError as exc:
+                return self._json(exc.status, {"error": str(exc)})
+            except (ValueError, TypeError) as exc:
+                return self._json(400, {"error": str(exc)})
+            except Exception as exc:  # noqa: BLE001 - one failed question must not kill the page
+                return self._json(500, {"error": f"{type(exc).__name__}: {exc}"})
+            return self._json(404, {"error": "not found"})
 
         def do_POST(self) -> None:  # noqa: N802
             if not self._local() or not self._same_origin():
                 return self._json(403, {"error": "forbidden"})
             try:
-                n = min(int(self.headers.get("Content-Length") or 0), 10_000)
+                n = min(int(self.headers.get("Content-Length") or 0), 64_000)
                 body = json.loads(self.rfile.read(n) or b"{}")
             except ValueError:
                 return self._json(400, {"error": "bad JSON"})
@@ -294,6 +323,8 @@ def make_handler(state: MinerState, restart: Callable[[], None]) -> type[BaseHTT
                 if phrase is None:
                     return self._json(404, {"error": "this miner has no local seed phrase"})
                 return self._json(200, {"seed": phrase})
+            if self.path.startswith("/api/ask/"):
+                return self._ask_post(self.path[len("/api/ask/"):], body)
             if self.path == "/api/restart":
                 self._json(200, {"restarting": True})
                 threading.Timer(0.5, restart).start()
@@ -336,9 +367,41 @@ button.primary{background:var(--acc);border-color:var(--acc);color:#fff}
 .note{color:var(--mute);font-size:13px;margin:8px 0 0}.warn{color:var(--bad)}
 #seed{display:none;margin-top:10px;padding:12px;border:1px dashed var(--bad);border-radius:8px}
 .wide{grid-column:1/-1}
+textarea,select,input[type=number]{font:inherit;color:var(--ink);background:var(--bg);border:1px solid var(--line);border-radius:8px;padding:8px}
+textarea{width:100%;resize:vertical;min-height:90px}
+.askrow{display:flex;flex-wrap:wrap;gap:14px;align-items:flex-end}.askrow label{margin:10px 0 0}
+.price{margin:12px 0 0;padding:10px 12px;border:1px solid var(--acc);border-radius:8px}
+.qa{border-top:1px solid var(--line);padding:12px 0 4px;margin-top:12px}
+.qa .q{color:var(--mute);white-space:pre-wrap;overflow-wrap:anywhere;max-height:4.5em;overflow:hidden}
+.qa .a{white-space:pre-wrap;overflow-wrap:anywhere;margin:6px 0}
+.limits{display:flex;flex-wrap:wrap;gap:14px;align-items:flex-end}.limits input{width:120px}
+summary{cursor:pointer;color:var(--mute);margin-top:14px}
 </style></head><body><main>
 <h1>Haruhi miner</h1><p class="sub" id="sub">connecting…</p>
 <div class="grid">
+ <section class="card wide" id="askcard" hidden><h2>Ask a model &middot; paid from this wallet</h2>
+  <p class="note warn" id="askoff" hidden></p>
+  <div id="askform">
+   <textarea id="q" maxlength="8000" placeholder="Ask anything, or paste text to summarize, translate or explain."></textarea>
+   <div class="askrow">
+    <label>Model<br><select id="amodel"></select></label>
+    <label>Answer length<br><select id="alen"></select></label>
+    <span class="note" id="aest"></span>
+   </div>
+   <button class="primary" id="aquote">Get price</button>
+   <div class="price" id="aconfirm" hidden><div id="aprice"></div>
+    <button class="primary" id="apay">Pay &amp; ask</button><button id="acancel">Cancel</button> <span class="note" id="acount"></span></div>
+   <p class="note" id="await" hidden>Waiting for the answer. Validators check it before any coins move; this can take a minute.</p>
+   <p class="note warn" id="aerr"></p>
+  </div>
+  <div id="ahist"></div>
+  <details><summary>Spending limits &middot; <span id="aspent"></span></summary>
+   <div class="limits">
+    <label>Most per question (HRH)<br><input type="number" id="lq" min="0" step="1"></label>
+    <label>Most per 24 hours (HRH)<br><input type="number" id="ld" min="0" step="1"></label>
+    <button id="lsave">Save limits</button></div>
+   <p class="note" id="lnote">The wallet refuses to sign anything above these. Questions and answers are kept only in memory, never on disk.</p>
+  </details></section>
  <section class="card"><h2>Status</h2><div class="big" id="state">–</div>
   <div class="row"><span>Gateway</span><span id="gateway"></span></div>
   <div class="row"><span>Miner</span><span id="miner"></span></div>
@@ -417,6 +480,43 @@ $("save").onclick=async()=>{try{await post("/api/settings",{n_threads:+$("thread
 $("restart").onclick=async()=>{$("setnote").textContent="Restarting… the miner finishes the jobs in hand, then reloads the model. This can take a minute.";try{await post("/api/restart")}catch(e){}};
 $("showseed").onclick=async()=>{const box=$("seed");if(box.style.display==="block"){box.style.display="none";$("showseed").textContent="Show seed phrase";return}
  try{const j=await post("/api/seed");$("seedtext").textContent=j.seed;box.style.display="block";$("showseed").textContent="Hide seed phrase"}catch(e){$("seedtext").textContent=e.message;box.style.display="block"}};
-refresh();setInterval(refresh,5000);
+const MODEL_NAMES={"pouw-cpu-8b":"Qwen3-8B","gpt-oss-120b":"gpt-oss-120b (large)","tinyllama-1.1b-q4":"TinyLlama 1.1B (tiny)"};
+const LEN_NAMES={100:"Short (~75 words)",250:"Medium (~190 words)",500:"Long (~375 words)",1000:"Very long (~750 words)"};
+const hrh=x=>x==null?"?":(+x).toLocaleString(undefined,{maximumFractionDigits:2})+" HRH";
+let ask=null,quote=null,qtimer=null;
+function estimate(){if(!ask)return;const m=ask.models.find(x=>x.id===$("amodel").value);
+ $("aest").textContent=m?"about "+hrh(m.estimate[$("alen").value])+" (you pay for the full length, even if the answer is shorter)":""}
+function renderHistory(h){$("ahist").innerHTML=h.map(e=>'<div class="qa"><div class="q">'+esc(e.prompt)+'</div><div class="a">'+esc(e.answer)+'</div>'+
+ '<p class="note">'+esc(MODEL_NAMES[e.model]||e.model)+' on '+esc(e.miner_id)+' &middot; paid '+esc(hrh(e.paid))+' &middot; '+esc(e.seconds)+' s &middot; '+
+ (e.verified?'<span style="color:var(--ok)">proof checked</span>':'<span class="warn">proof problems: '+esc(e.problems.join("; "))+'</span>')+
+ ' &middot; <code title="payment">'+esc(String(e.txid).slice(0,12))+'…</code></p></div>').join("")}
+async function loadAsk(first){let a;try{const r=await fetch("/api/ask");if(r.status===404){$("askcard").hidden=true;return}a=await r.json()}catch(e){return}
+ ask=a;$("askcard").hidden=false;
+ if(!a.enabled){$("askoff").hidden=false;$("askoff").textContent=a.why_disabled;$("askform").hidden=true}
+ $("aspent").textContent="spent "+hrh(a.spent_24h)+" of "+hrh(a.limits.max_per_day)+" in the last 24 hours";
+ if(first){$("lq").value=a.limits.max_per_question;$("ld").value=a.limits.max_per_day;
+  $("alen").innerHTML=a.token_choices.map(n=>'<option value="'+n+'"'+(n===250?' selected':'')+'>'+esc(LEN_NAMES[n]||n+" tokens")+'</option>').join("")}
+ const keep=$("amodel").value;
+ $("amodel").innerHTML=a.models.map(m=>'<option value="'+esc(m.id)+'">'+esc(MODEL_NAMES[m.id]||m.id)+'</option>').join("");
+ if(a.models.some(m=>m.id===keep))$("amodel").value=keep;else{const d=a.models.find(m=>m.default);if(d)$("amodel").value=d.id}
+ if(!a.models.length)$("aerr").textContent=a.models_error||"No model is being served right now.";
+ renderHistory(a.history);estimate()}
+function showQuote(q){quote=q;$("aconfirm").hidden=false;$("aquote").hidden=true;
+ $("aprice").innerHTML='<b>'+esc(hrh(q.total))+'</b> for '+esc(MODEL_NAMES[q.model]||q.model)+' on miner <code>'+esc(q.miner_id)+'</code> ('+esc(hrh(q.to_miner))+' to the miner, '+esc(hrh(q.burned))+' burned). Charged only if the answer passes validation.';
+ let left=Math.floor(q.expires_in);clearInterval(qtimer);
+ const t=()=>{$("acount").textContent="price held for "+left+" s";if(left--<=0){clearInterval(qtimer);resetAsk();$("aerr").textContent="The price expired. Get a new one."}};t();qtimer=setInterval(t,1000)}
+function resetAsk(){quote=null;clearInterval(qtimer);$("aconfirm").hidden=true;$("aquote").hidden=false;$("await").hidden=true;
+ ["aquote","apay","q","amodel","alen"].forEach(id=>$(id).disabled=false)}
+$("amodel").onchange=estimate;$("alen").onchange=estimate;
+$("aquote").onclick=async()=>{$("aerr").textContent="";$("aquote").disabled=true;
+ try{showQuote(await post("/api/ask/quote",{prompt:$("q").value,model:$("amodel").value,max_tokens:+$("alen").value}))}
+ catch(e){$("aerr").textContent=e.message;resetAsk()}};
+$("acancel").onclick=async()=>{resetAsk();try{await post("/api/ask/cancel")}catch(e){}};
+$("apay").onclick=async()=>{if(!quote)return;clearInterval(qtimer);$("acount").textContent="";$("aerr").textContent="";
+ ["apay","q","amodel","alen"].forEach(id=>$(id).disabled=true);$("acancel").hidden=true;$("await").hidden=false;
+ try{await post("/api/ask/pay",{job_id:quote.job_id});$("q").value=""}catch(e){$("aerr").textContent=e.message}
+ $("acancel").hidden=false;resetAsk();loadAsk(false);refresh()};
+$("lsave").onclick=async()=>{try{await post("/api/ask/limits",{max_per_question:+$("lq").value,max_per_day:+$("ld").value});$("lnote").textContent="Saved.";loadAsk(false)}catch(e){$("lnote").textContent="Not saved: "+e.message}};
+refresh();setInterval(refresh,5000);loadAsk(true);setInterval(()=>{if(!quote)loadAsk(false)},60000);
 </script></body></html>
 """

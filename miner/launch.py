@@ -257,6 +257,10 @@ def _start_dashboard(dashboard, worker, pull, gateway: str, address: str, data_d
         frontier_url=os.getenv("FRONTIER_TRACKER_URL", ""),
         frontier_link=os.getenv("FRONTIER_TRACKER_LINK", ""),
     )
+    from miner import ask
+
+    state.ask = ask.from_env(gateway=gateway, chain_url=state.chain_url, payout_address=address,
+                             wallet_path=state.wallet_path, data_dir=data_dir)
     try:
         dashboard.start(state, host, port, restart=restart)
     except OSError as exc:  # port taken: mining matters more than the page
