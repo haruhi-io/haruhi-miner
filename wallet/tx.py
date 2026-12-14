@@ -28,6 +28,10 @@ class TransferTx(BaseModel):
     # commitment, in the same block, never on its own. Signed only when set,
     # so transfers made before this field existed keep their txids.
     job_commitment: str = ""
+    # Free text the receiver reads, e.g. an exchange's deposit tag (GO-LIVE 3.12).
+    # Up to MAX_MEMO_CHARS printable ASCII characters; signed only when set, like
+    # job_commitment, so transfers without one keep their txids.
+    memo: str = ""
 
     def signing_payload(self) -> bytes:
         body = {
@@ -41,6 +45,8 @@ class TransferTx(BaseModel):
         }
         if self.job_commitment:
             body["job_commitment"] = self.job_commitment
+        if self.memo:
+            body["memo"] = self.memo
         return json.dumps(body, sort_keys=True, separators=(",", ":")).encode()
 
     def compute_txid(self) -> str:
@@ -62,6 +68,7 @@ def build_signed_transfer(
     nonce: int,
     fee_atoms: int = 0,
     job_commitment: str = "",
+    memo: str = "",
 ) -> TransferTx:
     if atoms <= 0:
         raise ValueError("atoms must be positive")
@@ -80,8 +87,9 @@ def build_signed_transfer(
         nonce=nonce,
         public_key_hex=keypair.public_key_hex,
         job_commitment=job_commitment,
+        memo=memo,
     )
-    check = _check_job_commitment(job_commitment)
+    check = _check_job_commitment(job_commitment) or _check_memo(memo)
     if check:
         raise ValueError(check)
     sig = sign_message(keypair, tx.signing_payload())
@@ -99,6 +107,18 @@ def _check_job_commitment(value: str) -> str:
     return ""
 
 
+MAX_MEMO_CHARS = 64
+
+
+def _check_memo(value: str) -> str:
+    """'' if `value` is a valid memo (empty, or up to 64 printable ASCII characters), else the error."""
+    if len(value) > MAX_MEMO_CHARS:
+        return f"memo is at most {MAX_MEMO_CHARS} characters"
+    if any(not (0x20 <= ord(c) <= 0x7E) for c in value):
+        return "memo must be printable ASCII (no control or non-ASCII characters)"
+    return ""
+
+
 def verify_transfer(tx: TransferTx) -> TxValidationResult:
     if not is_valid_address(tx.from_address) or not is_valid_address(tx.to_address):
         return TxValidationResult(False, "invalid address")
@@ -108,7 +128,7 @@ def verify_transfer(tx: TransferTx) -> TxValidationResult:
         return TxValidationResult(False, "negative fee")
     if tx.from_address == tx.to_address:
         return TxValidationResult(False, "self-transfer forbidden")
-    bad = _check_job_commitment(tx.job_commitment)
+    bad = _check_job_commitment(tx.job_commitment) or _check_memo(tx.memo)
     if bad:
         return TxValidationResult(False, bad)
     try:

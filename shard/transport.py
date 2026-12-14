@@ -128,25 +128,33 @@ class NodeIdentity:
 
     @classmethod
     def load_or_create(cls, path: str | Path) -> "NodeIdentity":
-        """Stored unencrypted, like wallet keys today (see STATUS hard to-dos).
+        """Encrypted with the key passphrase when one is available
+        (wallet/keyfile.py), and always on mainnet.
 
         A file from an older key format keeps its seed, but the seed now
         makes a different key, so the node gets a new node_id; the file is
         rewritten to say so."""
+        from wallet import keyfile
+
         p = Path(path)
         if p.exists():
-            saved = json.loads(p.read_text("utf-8"))
+            raw = json.loads(p.read_text("utf-8"))
+            sealed = keyfile.is_sealed(raw)
+            sealer = keyfile.sealer_for(p, sealed_on_disk=sealed, prompt=False)
+            saved = sealer.open(raw) if sealed else raw
             ident = cls.from_seed(bytes.fromhex(saved["seed"]))
-            if saved.get("node_id") != ident.node_id:
-                ident._write(p)
+            # Rewrite an old format, or seal a plaintext key now that a passphrase is set.
+            if saved.get("node_id") != ident.node_id or (sealer and not sealed):
+                ident._write(p, sealer)
             return ident
         ident = cls.generate()
-        p.parent.mkdir(parents=True, exist_ok=True)
-        ident._write(p)
+        ident._write(p, keyfile.sealer_for(p, sealed_on_disk=False, prompt=False))
         return ident
 
-    def _write(self, p: Path) -> None:
-        p.write_text(json.dumps({"algo": KEY_ALGO, "node_id": self.node_id, "seed": self.seed.hex()}), "utf-8")
+    def _write(self, p: Path, sealer=None) -> None:
+        from wallet import keyfile
+
+        keyfile.write_json(p, {"algo": KEY_ALGO, "node_id": self.node_id, "seed": self.seed.hex()}, sealer)
 
     @property
     def node_id(self) -> str:

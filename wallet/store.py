@@ -13,6 +13,9 @@ give their saved public keys. All of them are refused with a message saying
 so. Their seed phrase still works: `restore` it into a new file to get the
 current accounts of the same paths.
 
+The file can be encrypted with a passphrase (wallet/keyfile.py): it then
+holds only the sealed content. On mainnet it must be.
+
 A wallet belongs to one network (wallet/network.py). Opening it with a
 different NETWORK is refused, so testnet keys never end up making mainnet
 addresses or the other way round.
@@ -25,7 +28,7 @@ import time
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
-from wallet import bip39, hd, network
+from wallet import bip39, hd, keyfile, network
 from wallet.address import is_valid_address, pubkey_to_address
 from wallet.keys import KEY_ALGO, Keypair, is_public_key_hex
 
@@ -47,8 +50,11 @@ class WalletAccount:
 
 
 class WalletStore:
-    def __init__(self, path: str | Path = "data/wallet.json") -> None:
+    def __init__(self, path: str | Path = "data/wallet.json", *, prompt: bool = True) -> None:
         self.path = Path(path)
+        self._prompt = prompt
+        self._sealer: keyfile.Sealer | None = None
+        self._sealer_ready = False
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self.accounts: list[WalletAccount] = []
         self.mnemonic: str | None = None
@@ -60,7 +66,8 @@ class WalletStore:
     def _load(self) -> None:
         if not self.path.exists():
             return
-        raw = json.loads(self.path.read_text(encoding="utf-8"))
+        raw, self._sealer = keyfile.read_json(self.path, prompt=self._prompt)
+        self._sealer_ready = True
         saved_net = raw.get("network")
         if saved_net is not None and saved_net != self.network.name:
             # testnet and regtest share keys and prefix, so treat them as one.
@@ -92,11 +99,25 @@ class WalletStore:
             "coin": "haruhi",
             "version": FILE_VERSION,
             "network": self.network.name,
-            "warning": "Seed phrase and private keys in plaintext. Anyone with this file can spend the coins.",
             "mnemonic": self.mnemonic,
             "accounts": [asdict(a) for a in self.accounts],
         }
-        self.path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+        if not self._sealer_ready:  # a new file: seal it if a passphrase is available
+            self._sealer = keyfile.sealer_for(self.path, sealed_on_disk=False, prompt=self._prompt)
+            self._sealer_ready = True
+        if self._sealer is None:
+            payload["warning"] = "Seed phrase and private keys in plaintext. Anyone with this file can spend the coins."
+        keyfile.write_json(self.path, payload, self._sealer)
+
+    def encrypt(self, passphrase: str) -> None:
+        """Seal this file with `passphrase` (or change the passphrase of a sealed one)."""
+        self._sealer = keyfile.Sealer(passphrase)
+        self._sealer_ready = True
+        self.save()
+
+    @property
+    def encrypted(self) -> bool:
+        return self._sealer is not None
 
     # ------------------------------------------------------------ seed
 

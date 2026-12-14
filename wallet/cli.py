@@ -1,4 +1,4 @@
-"""CLI: python -m wallet create|restore|seed|address|balance|list|send|pay|proxy|dispute|bond|unbond|history"""
+"""CLI: python -m wallet create|restore|seed|address|balance|list|send|pay|proxy|dispute|bond|unbond|history|encrypt"""
 
 from __future__ import annotations
 
@@ -145,6 +145,7 @@ def cmd_send(args: argparse.Namespace) -> None:
             atoms=atoms,
             nonce=nonce,
             fee_atoms=fee_atoms,
+            memo=args.memo or "",
         )
         resp = client.post(f"{chain}/tx/send", json=tx.model_dump())
         if resp.status_code >= 400:
@@ -357,6 +358,29 @@ def cmd_history(args: argparse.Namespace) -> None:
         print(json.dumps(resp.json(), indent=2))
 
 
+def cmd_encrypt(args: argparse.Namespace) -> None:
+    """Encrypt a wallet file or node key with a passphrase, or change its passphrase.
+
+    The current passphrase (if the file is already encrypted) comes from
+    HARUHI_PASSPHRASE_FILE or a prompt; the new one from --new-passphrase-file
+    or a prompt."""
+    from wallet import keyfile
+
+    path = Path(args.file or getattr(args, "wallet", None) or os.getenv("WALLET_PATH", "data/wallet.json"))
+    if not path.exists():
+        raise SystemExit(f"{path} does not exist")
+    content, _ = keyfile.read_json(path)
+    if args.new_passphrase_file:
+        new = Path(args.new_passphrase_file).read_text(encoding="utf-8").rstrip("\r\n")
+    else:
+        new = keyfile.prompt_passphrase(f"{path} (new)", confirm=True)
+        if new is None:
+            raise SystemExit("no terminal to type a passphrase in: use --new-passphrase-file")
+    content.pop("warning", None)
+    keyfile.write_json(path, content, keyfile.Sealer(new))
+    print(f"{path} is encrypted. Services read the passphrase from the file named in {keyfile.ENV_FILE}.")
+
+
 def _add_wallet_path(p: argparse.ArgumentParser) -> None:
     # SUPPRESS: when omitted here, keep a --wallet given before the subcommand
     # instead of overwriting it with None.
@@ -415,6 +439,8 @@ def main(argv: list[str] | None = None) -> None:
     p_send.add_argument("--fee-atoms", type=int, default=DEFAULT_FEE_ATOMS, dest="fee_atoms",
                         help=f"default {DEFAULT_FEE_ATOMS}, the chain's minimum")
     p_send.add_argument("--chain", help="Chain node base URL")
+    p_send.add_argument("--memo", help="Up to 64 printable ASCII characters the receiver sees "
+                        "(e.g. an exchange's deposit tag). Public on chain")
     p_send.set_defaults(func=cmd_send)
 
     p_pay = sub.add_parser("pay", help="Ask a model something, paying the miner from this wallet")
@@ -504,6 +530,14 @@ def main(argv: list[str] | None = None) -> None:
     p_hist.add_argument("--chain")
     p_hist.add_argument("--limit", type=int, default=20)
     p_hist.set_defaults(func=cmd_history)
+
+    p_enc = sub.add_parser("encrypt", help="Encrypt a wallet file or node key with a passphrase "
+                           "(or change the passphrase)")
+    _add_wallet_path(p_enc)
+    p_enc.add_argument("--file", help="Any key file (wallet.json, node.json, gateway_key.json); "
+                       "default: the wallet")
+    p_enc.add_argument("--new-passphrase-file", help="Read the new passphrase from this file instead of a prompt")
+    p_enc.set_defaults(func=cmd_encrypt)
 
     args = parser.parse_args(argv)
     args.func(args)

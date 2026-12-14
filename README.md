@@ -4,6 +4,8 @@ Mine [Haruhi](https://haruhi.io) by answering AI requests with your computer's C
 
 **Testnet only for now. Testnet coins are worthless,** and the network may be reset.
 
+**Experimental software, provided as-is.** The testnet and the software come with no warranty of any kind. The network may break, stop, change or be reset at any time. Taking part earns nothing on mainnet: no testnet balance or activity carries over, and there are no airdrops or retroactive rewards.
+
 ## What you need
 
 - A 64-bit CPU from roughly 2013 or later (Intel Haswell or newer, any AMD Ryzen).
@@ -187,6 +189,19 @@ docker cp haruhi-miner:/data/wallet.json ./haruhi-wallet-backup.json
 ```
 
 If you'd rather be paid to an address you already have (for example from the [Haruhi wallet](https://github.com/haruhi-io/haruhi-wallet)), add `-e MINER_ADDRESS=<your address>` to the command. Then the volume only holds your miner key.
+
+### Encrypting your keys
+
+By default the volume holds your keys in plain files: anyone who can read it can spend your coins. To encrypt them, put a passphrase (8 characters or more) in a file in a folder only you can read, mount that folder, and encrypt both files once:
+
+```sh
+mkdir -p ~/haruhi-secret && chmod 700 ~/haruhi-secret
+printf '%s' 'your long passphrase' > ~/haruhi-secret/passphrase && chmod 600 ~/haruhi-secret/passphrase
+docker exec -i haruhi-miner python -m wallet encrypt --wallet /data/wallet.json --new-passphrase-file /dev/stdin < ~/haruhi-secret/passphrase
+docker exec -i haruhi-miner python -m wallet encrypt --file /data/node.json --new-passphrase-file /dev/stdin < ~/haruhi-secret/passphrase
+```
+
+From then on, start the miner with the folder mounted and the passphrase file named, by adding `-v ~/haruhi-secret:/run/haruhi-secret:ro -e HARUHI_PASSPHRASE_FILE=/run/haruhi-secret/passphrase` to the `docker run` command (the compose file has the same two lines, commented out). Without them the miner stops at start with "is encrypted". Keep a copy of the passphrase offline: the backup above is useless without it, and the seed phrase is the only other way back in.
 
 ## Settings
 
