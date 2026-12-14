@@ -258,13 +258,12 @@ class MinerWorker:
     def payout_address(self) -> str:
         """This miner's own Haruhi address (MINER_ADDRESS on the miner's machine)."""
         addr = self._payout_address if self._payout_address is not None else os.getenv("MINER_ADDRESS", "")
-        from wallet.network import looks_like_address
-
-        if looks_like_address(addr):
+        if addr:
             from wallet.address import is_valid_address
 
             if not is_valid_address(addr):
-                raise ValueError(f"invalid MINER_ADDRESS: {addr}")
+                # The chain credits rewards to the string as given, so refuse before any work is done.
+                raise ValueError(f"invalid MINER_ADDRESS: {addr!r} is not a valid haruhi address")
         return addr
 
     def served_model_ids(self) -> list[str]:
