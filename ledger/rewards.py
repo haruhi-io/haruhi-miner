@@ -6,7 +6,6 @@ import hashlib
 import json
 import sqlite3
 import threading
-import time
 from pathlib import Path
 
 from proto.schemas import Attestation, RewardRecord
@@ -52,17 +51,9 @@ class RewardLedger:
                 )
                 """
             )
-            conn.execute(
-                """
-                CREATE TABLE IF NOT EXISTS escrow (
-                    job_id TEXT PRIMARY KEY,
-                    requester TEXT NOT NULL,
-                    atoms INTEGER NOT NULL,
-                    status TEXT NOT NULL,
-                    created_at REAL NOT NULL
-                )
-                """
-            )
+            # Who paid for which job is the payer's own transfer, on chain; the
+            # gateway keeps no record of it. Drop the table older gateways kept.
+            conn.execute("DROP TABLE IF EXISTS escrow")
             conn.commit()
 
     def next_height(self) -> int:
@@ -71,35 +62,6 @@ class RewardLedger:
                 "SELECT COALESCE(MAX(height), 0) AS h FROM rewards"
             ).fetchone()
             return int(row["h"]) + 1
-
-    def prune_escrow(self, older_than_s: float) -> int:
-        """Forget escrow rows (who paid for which job) older than this (GO-LIVE 1.9)."""
-        with self._lock:
-            cur = self._connect().execute("DELETE FROM escrow WHERE created_at < ?", (time.time() - older_than_s,))
-            self._connect().commit()
-            return cur.rowcount
-
-    def scrub_requesters(self, to_id) -> int:
-        """Replace any stored requester that isn't already an id with `to_id(requester)`.
-        Older gateways stored the API key itself here."""
-        with self._lock:
-            conn = self._connect()
-            rows = conn.execute("SELECT DISTINCT requester FROM escrow").fetchall()
-            n = 0
-            for (req,) in rows:
-                new = to_id(req)
-                if new != req:
-                    n += conn.execute("UPDATE escrow SET requester = ? WHERE requester = ?", (new, req)).rowcount
-            conn.commit()
-            return n
-
-    def lock_escrow(self, job_id: str, requester: str, atoms: int) -> None:
-        with self._lock:
-            self._connect().execute(
-                "INSERT OR REPLACE INTO escrow (job_id, requester, atoms, status, created_at) VALUES (?, ?, ?, ?, ?)",
-                (job_id, requester, atoms, "locked", time.time()),
-            )
-            self._connect().commit()
 
     def settle_from_attestation(self, attestation: Attestation, reward_atoms: int) -> RewardRecord:
         if not attestation.quorum_passed:
@@ -141,10 +103,6 @@ class RewardLedger:
                 ON CONFLICT(miner_id) DO UPDATE SET atoms = atoms + excluded.atoms
                 """,
                 (record.miner_id, record.atoms),
-            )
-            conn.execute(
-                "UPDATE escrow SET status = ? WHERE job_id = ?",
-                ("settled", attestation.job_id),
             )
             conn.commit()
         return record

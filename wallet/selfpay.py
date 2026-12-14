@@ -290,14 +290,15 @@ def sealed_fields(prepared: dict[str, Any], messages: list[dict[str, str]]) -> d
     return {"sealed_prompt": ct, "prompt_key": seal(prepared["miner_keys"]["enc_pubkey"], k)}
 
 
-def run(gateway: str, job_id: str, tx: TransferTx, client: httpx.Client | None = None,
+def run(gateway: str, job_id: str, tx: TransferTx | None, client: httpx.Client | None = None,
         sealed: dict[str, str] | None = None) -> dict[str, Any]:
-    """Step 2: hand over the signed payment (and a sealed prompt) and get the answer."""
+    """Step 2: hand over the signed payment (and a sealed prompt) and get the
+    answer. `tx` is None for a bootstrap job, which has no payment."""
     own = client is None
     client = client or httpx.Client(timeout=300.0)
     try:
         return _post(client, f"{gateway.rstrip('/')}/v1/jobs/{job_id}/run",
-                     {"payment": tx.model_dump(), **(sealed or {})})
+                     {**({"payment": tx.model_dump()} if tx is not None else {}), **(sealed or {})})
     finally:
         if own:
             client.close()
@@ -446,12 +447,16 @@ def pay_and_run(
                 break
         if prepared is None:
             raise GatewayError(503, {"detail": {"message": f"no gateway could take the job: {last}"}})
-        pay = check_request(prepared, address=address, messages=messages, model=model,
-                            max_tokens=max_tokens, temperature=temperature, max_atoms=max_atoms,
-                            job_id=job_id, tip_height=tip, miner_address=miner or None)
-        if confirm is not None and not confirm(prepared):
-            raise SelfPayRefused("not signing: cancelled")
-        tx = sign_request(pay, keypair)
+        if prepared.get("bootstrap") and prepared.get("payment") is None:
+            # Before the chain asks for payments: nothing to sign or check.
+            tx = None
+        else:
+            pay = check_request(prepared, address=address, messages=messages, model=model,
+                                max_tokens=max_tokens, temperature=temperature, max_atoms=max_atoms,
+                                job_id=job_id, tip_height=tip, miner_address=miner or None)
+            if confirm is not None and not confirm(prepared):
+                raise SelfPayRefused("not signing: cancelled")
+            tx = sign_request(pay, keypair)
         out = run(gateway, prepared["job_id"], tx, client=client,
                   sealed=sealed_fields(prepared, messages) if seal else None)
         problems = verify_answer(out, prepared["job_commitment"], chain_url, client,

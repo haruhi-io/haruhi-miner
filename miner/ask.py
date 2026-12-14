@@ -248,9 +248,13 @@ class AskService:
                 prepared = prepare(self.gateway, address=self.address, messages=messages, model=model,
                                    max_tokens=max_tokens, temperature=TEMPERATURE, max_atoms=cap,
                                    client=c, job_id=job_id, seed_height=tip)
-            pay = check_request(prepared, address=self.address, messages=messages, model=model,
-                                max_tokens=max_tokens, temperature=TEMPERATURE, max_atoms=cap,
-                                job_id=job_id, tip_height=tip)
+            if prepared.get("bootstrap") and prepared.get("payment") is None:
+                # Before the chain asks for payments: a free job, nothing to sign.
+                pay = {"atoms": 0, "fee_atoms": 0, "bootstrap": True}
+            else:
+                pay = check_request(prepared, address=self.address, messages=messages, model=model,
+                                    max_tokens=max_tokens, temperature=TEMPERATURE, max_atoms=cap,
+                                    job_id=job_id, tip_height=tip)
         except GatewayError as exc:
             raise AskError(_gateway_message(exc, paying=False), 402 if exc.status == 402 else 502) from None
         except SelfPayRefused as exc:
@@ -297,7 +301,7 @@ class AskService:
         try:
             store = WalletStore(self.wallet_path)
             acct = store.get(address=self.address)
-            tx = sign_request(q["_pay"], store.keypair(acct.label))
+            tx = None if q["_pay"].get("bootstrap") else sign_request(q["_pay"], store.keypair(acct.label))
             try:
                 with self._client(300.0) as c:
                     out = run(self.gateway, job_id, tx, client=c)
