@@ -100,6 +100,84 @@ Only the amounts you spend are written to disk (`/data/ask_spend.jsonl`, to enfo
 
 The Ask box only works when the payout key is in the miner's volume. If you set `MINER_ADDRESS` to an address from another wallet, the page says it can't pay. Add `-e ASK=0` to the start command to turn the Ask box off entirely.
 
+## Use Haruhi from your own code and apps
+
+Anything that talks to the OpenAI API (the `openai` libraries, chat apps, editor plugins, agent frameworks) can use the Haruhi network through a small endpoint on your own computer. It pays for each request from your wallet: there is no account, no API key from anyone, and nobody holds coins for you.
+
+Start it next to your miner, with the same volume (your wallet stays there):
+
+```sh
+docker run -d --name haruhi-proxy --restart unless-stopped -p 127.0.0.1:8402:8402 \
+  -v haruhi-miner:/data ghcr.io/haruhi-io/haruhi-miner:latest \
+  python -m wallet proxy --wallet /data/wallet.json --label miner --host 0.0.0.0 \
+  --max-coins 5 --budget-coins 100
+docker logs haruhi-proxy        # shows the base URL and your local API key
+```
+
+Then point your tool at it:
+
+| Setting | Value |
+|---|---|
+| Base URL | `http://localhost:8402/v1` |
+| API key | the `hrh-local-…` key from `docker logs haruhi-proxy` (kept in the volume, so it stays the same) |
+| Model | a model id from `GET /v1/models`, or `pouw-auto` for the largest one within your limit |
+
+Many tools read these from the environment: `OPENAI_BASE_URL=http://localhost:8402/v1` and `OPENAI_API_KEY=hrh-local-…`.
+
+Python:
+
+```python
+from openai import OpenAI
+
+client = OpenAI(base_url="http://localhost:8402/v1", api_key="hrh-local-...")
+reply = client.chat.completions.create(
+    model="pouw-cpu-8b",
+    messages=[{"role": "user", "content": "Summarize proof of useful work in one sentence."}],
+    max_tokens=120,
+)
+print(reply.choices[0].message.content)
+print(reply.model_extra["pouw"]["charged_atoms"])   # what it cost, in atoms (1 HRH = 100,000,000)
+```
+
+JavaScript (`npm install openai`):
+
+```js
+import OpenAI from "openai";
+const client = new OpenAI({ baseURL: "http://localhost:8402/v1", apiKey: "hrh-local-..." });
+const reply = await client.chat.completions.create({
+  model: "pouw-cpu-8b",
+  messages: [{ role: "user", content: "Name three uses for a spare CPU." }],
+  max_tokens: 120,
+});
+console.log(reply.choices[0].message.content);
+```
+
+curl:
+
+```sh
+curl http://localhost:8402/v1/chat/completions -H "Authorization: Bearer hrh-local-..." \
+  -H "Content-Type: application/json" \
+  -d '{"model": "pouw-auto", "messages": [{"role": "user", "content": "Hello"}], "max_tokens": 60}'
+```
+
+**Limits that protect your coins:**
+
+| Option | What it does |
+|---|---|
+| `--max-coins` | Required. The most one request may cost; the wallet refuses to sign above it |
+| `--budget-coins` | The most to spend in all until the proxy restarts |
+| `--max-tokens-cap` | The longest answer a request may ask for (default 1024). You pay for the length asked, so tools that ask for long answers cost more |
+| `--model` | The model to use when a tool asks for one the network doesn't have, such as `gpt-4o` (default `pouw-auto`) |
+| `--save-dir` | Keep each job and answer, to `python -m wallet dispute` one later |
+
+Each request is checked the same way as on the Ask page: the price, the job and the answer's proof. A request that fails the price check is never paid. Validators check every answer, and a rejected answer costs nothing. The answer carries a `pouw` object with the miner, the price and the payment, and the response header `X-Haruhi-Verified` says whether its proof checked out.
+
+**Keep it private.** Leave the `-p 127.0.0.1:…` part as it is: the proxy spends your coins. It also needs its key, and it refuses requests from web pages, so a site you visit can't use it.
+
+**What it doesn't do yet.** Answers don't stream token by token: with `stream: true` the whole answer arrives as one piece, which streaming clients accept. There are no tool or function calls, images, or embeddings. Requests are answered one at a time, because the chain runs one job per paying address; a question from the Ask page at the same moment waits its turn or is refused.
+
+Without Docker, with this repository installed (see *Without Docker*), it is `python -m wallet proxy --label <your label> --max-coins 5`. To skip the endpoint and pay from Python directly, use `pay_and_run` in `wallet/selfpay.py`; `python -m wallet pay "question"` does the same from the command line.
+
 ## Keep your coins
 
 Your wallet's private key lives in the `haruhi-miner` Docker volume. Back it up:

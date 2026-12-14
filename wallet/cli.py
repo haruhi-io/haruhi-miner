@@ -1,4 +1,4 @@
-"""CLI: python -m wallet create|restore|seed|address|balance|list|send|pay|dispute|bond|unbond|history"""
+"""CLI: python -m wallet create|restore|seed|address|balance|list|send|pay|proxy|dispute|bond|unbond|history"""
 
 from __future__ import annotations
 
@@ -213,6 +213,48 @@ def cmd_pay(args: argparse.Namespace) -> None:
           file=sys.stderr)
 
 
+def cmd_proxy(args: argparse.Namespace) -> None:
+    """Serve an OpenAI-compatible endpoint on this machine that pays from this wallet."""
+    from wallet.proxy import DEFAULT_PORT, Proxy, ProxyConfig, load_token, serve
+
+    store = _store(args.wallet)
+    acct = store.get(label=args.label)
+    gateways = [g.strip().rstrip("/") for g in
+                (args.gateway or os.getenv("GATEWAY_URL", "https://gateway.haruhi.io")).split(",") if g.strip()]
+    chain_url = args.chain or os.getenv("CHAIN_URL")
+    if not chain_url:
+        chain_url = gateways[0] + "/chain"
+        print("[note] checking answers against the gateway's own view of the chain; pass --chain <a node "
+              "you trust> so the gateway can't choose what this wallet sees", file=sys.stderr)
+    if args.max_coins is None or args.max_coins <= 0:
+        raise SystemExit("--max-coins is required: the most one request may cost (the wallet won't sign above it)")
+    wallet_path = Path(args.wallet or os.getenv("WALLET_PATH", "data/wallet.json"))
+    token = args.token or os.getenv("HARUHI_PROXY_TOKEN") or load_token(
+        wallet_path.with_name(wallet_path.name + ".proxy-token"))
+    cfg = ProxyConfig(
+        gateways=gateways, chain_url=chain_url, keypair=store.keypair(args.label), address=acct.address,
+        token=token, max_atoms=int(round(args.max_coins * ATOMS_PER_COIN)),
+        budget_atoms=int(round(args.budget_coins * ATOMS_PER_COIN)) if args.budget_coins else None,
+        model=args.model, max_tokens_cap=args.max_tokens_cap, seal=args.seal, pick_miner=args.pick_miner,
+        save_dir=Path(args.save_dir) if args.save_dir else None,
+    )
+    port = args.port or DEFAULT_PORT
+    server = serve(Proxy(cfg), args.host, port)
+    # 0.0.0.0 inside Docker: the client still reaches it through the published port on localhost.
+    shown = "localhost" if args.host in ("127.0.0.1", "::1", "0.0.0.0", "::") else args.host
+    print(f"Paying from {acct.address} (label {args.label!r}); at most {args.max_coins} HRH a request"
+          + (f", {args.budget_coins} HRH in all" if args.budget_coins else "") + ".", file=sys.stderr)
+    print(f"OpenAI base URL: http://{shown}:{port}/v1", file=sys.stderr)
+    print(f"API key:         {token}", file=sys.stderr)
+    print("Ctrl+C stops it.", file=sys.stderr, flush=True)
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        server.server_close()
+
+
 def cmd_dispute(args: argparse.Namespace) -> None:
     """Ask an audit panel to re-judge an answer saved with `pay --save`."""
     from wallet.selfpay import GatewayError, SelfPayRefused, dispute
@@ -355,6 +397,33 @@ def main(argv: list[str] | None = None) -> None:
                        help="Let this wallet, not the gateway, choose the miner (by work on chain)")
     p_pay.add_argument("--save", help="Write the job and answer to this file, to `dispute` later")
     p_pay.set_defaults(func=cmd_pay)
+
+    p_proxy = sub.add_parser("proxy", help="Serve an OpenAI-compatible endpoint on this machine that pays "
+                             "each request from this wallet")
+    _add_wallet_path(p_proxy)
+    p_proxy.add_argument("--label", default="default", help="Paying account label")
+    p_proxy.add_argument("--max-coins", type=float, dest="max_coins",
+                         help="Required: most HRH one request may cost; the wallet refuses to sign above it")
+    p_proxy.add_argument("--budget-coins", type=float, dest="budget_coins",
+                         help="Most HRH to spend in all before the proxy refuses further requests")
+    p_proxy.add_argument("--gateway", help="Gateway URL, or several comma-separated to fall back on "
+                         "(default $GATEWAY_URL or https://gateway.haruhi.io)")
+    p_proxy.add_argument("--chain", help="Chain URL to check answers against (default $CHAIN_URL or <gateway>/chain)")
+    p_proxy.add_argument("--host", default="127.0.0.1",
+                         help="Address to listen on (default 127.0.0.1: only this machine)")
+    p_proxy.add_argument("--port", type=int, help="Port (default 8402)")
+    p_proxy.add_argument("--token", help="API key clients must send (default: made once and kept in "
+                         "<wallet>.proxy-token, or $HARUHI_PROXY_TOKEN)")
+    p_proxy.add_argument("--model", help="Model for requests naming one the network doesn't serve "
+                         "(default pouw-auto: the largest within --max-coins)")
+    p_proxy.add_argument("--max-tokens-cap", type=int, default=1024, dest="max_tokens_cap",
+                         help="Most tokens one answer may have (default 1024)")
+    p_proxy.add_argument("--seal", action="store_true", help="Encrypt each prompt for the chosen miner")
+    p_proxy.add_argument("--pick-miner", action="store_true", dest="pick_miner",
+                         help="Let this wallet, not the gateway, choose the miner")
+    p_proxy.add_argument("--save-dir", dest="save_dir",
+                         help="Keep each job and answer here, to `dispute` later")
+    p_proxy.set_defaults(func=cmd_proxy)
 
     p_disp = sub.add_parser("dispute", help="Have an audit panel re-judge an answer saved with pay --save")
     _add_wallet_path(p_disp)
