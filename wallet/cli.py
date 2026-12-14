@@ -152,8 +152,20 @@ def cmd_send(args: argparse.Namespace) -> None:
         print(json.dumps(resp.json(), indent=2))
 
 
+def _wallet_path(args: argparse.Namespace) -> Path:
+    return Path(getattr(args, "wallet", None) or os.getenv("WALLET_PATH", "data/wallet.json"))
+
+
+def _gateway_terms(gateway: str) -> dict | None:
+    from wallet.terms import fetch_terms
+
+    with httpx.Client(timeout=10.0) as client:
+        return fetch_terms(gateway, client)
+
+
 def cmd_pay(args: argparse.Namespace) -> None:
     """Ask a model something and pay the miner from this wallet (self-pay)."""
+    from wallet import terms as tos
     from wallet.selfpay import GatewayError, SelfPayRefused, pay_and_run
 
     store = _store(args.wallet)
@@ -184,20 +196,37 @@ def cmd_pay(args: argparse.Namespace) -> None:
             return True
         return input("Pay? [y/N] ").strip().lower() in ("y", "yes")
 
+    # Terms (clickwrap): asked before anything is prepared, and again if the
+    # gateway's version changed. --accept-terms accepts without the prompt.
+    terms_store = tos.TermsStore(tos.store_path_for(_wallet_path(args)))
+    ask = None if args.yes else tos.ask_on_terminal
     try:
-        out = pay_and_run(
-            gateways,
-            chain_url=chain_url,
-            keypair=store.keypair(args.label),
-            address=acct.address,
-            messages=[{"role": "user", "content": prompt}],
-            model=args.model,
-            max_tokens=args.max_tokens,
-            max_atoms=max_atoms,
-            confirm=confirm,
-            seal=args.seal,
-            pick_miner=True if args.pick_miner else None,
-        )
+        accept = tos.resolve(_gateway_terms(gateways[0]), terms_store, args.accept_terms or "", ask)
+        for attempt in range(2):
+            try:
+                out = pay_and_run(
+                    gateways,
+                    chain_url=chain_url,
+                    keypair=store.keypair(args.label),
+                    address=acct.address,
+                    messages=[{"role": "user", "content": prompt}],
+                    model=args.model,
+                    max_tokens=args.max_tokens,
+                    max_atoms=max_atoms,
+                    confirm=confirm,
+                    seal=args.seal,
+                    pick_miner=True if args.pick_miner else None,
+                    accept_terms=accept,
+                )
+                break
+            except GatewayError as exc:
+                needed = tos.terms_from_error(exc)
+                if needed is None or attempt:
+                    raise
+                # The gateway that took the job wants (other) terms: nothing was signed yet.
+                accept = tos.resolve(needed, terms_store, "", ask)
+    except tos.TermsNotAccepted as exc:
+        raise SystemExit(str(exc)) from exc
     except (GatewayError, SelfPayRefused) as exc:
         raise SystemExit(str(exc)) from exc
     if args.save:
@@ -215,6 +244,7 @@ def cmd_pay(args: argparse.Namespace) -> None:
 
 def cmd_proxy(args: argparse.Namespace) -> None:
     """Serve an OpenAI-compatible endpoint on this machine that pays from this wallet."""
+    from wallet import terms as tos
     from wallet.proxy import DEFAULT_PORT, Proxy, ProxyConfig, load_token, serve
 
     store = _store(args.wallet)
@@ -231,12 +261,23 @@ def cmd_proxy(args: argparse.Namespace) -> None:
     wallet_path = Path(args.wallet or os.getenv("WALLET_PATH", "data/wallet.json"))
     token = args.token or os.getenv("HARUHI_PROXY_TOKEN") or load_token(
         wallet_path.with_name(wallet_path.name + ".proxy-token"))
+    # Non-interactive: the gateway's terms must already be accepted, by
+    # --accept-terms or earlier with `wallet pay`. No prompt here.
+    terms_store = tos.TermsStore(tos.store_path_for(wallet_path))
+    terms = _gateway_terms(gateways[0])
+    try:
+        accept = tos.resolve(terms, terms_store, args.accept_terms or "", None)
+    except tos.TermsNotAccepted as exc:
+        raise SystemExit(f"{exc}\nThe proxy can't ask; start it again with --accept-terms VERSION.") from exc
+    if terms is None and not accept:
+        print("[note] couldn't ask the gateway for its terms; if it requires them, requests will be refused "
+              "until you restart with --accept-terms VERSION", file=sys.stderr)
     cfg = ProxyConfig(
         gateways=gateways, chain_url=chain_url, keypair=store.keypair(args.label), address=acct.address,
         token=token, max_atoms=int(round(args.max_coins * ATOMS_PER_COIN)),
         budget_atoms=int(round(args.budget_coins * ATOMS_PER_COIN)) if args.budget_coins else None,
         model=args.model, max_tokens_cap=args.max_tokens_cap, seal=args.seal, pick_miner=args.pick_miner,
-        save_dir=Path(args.save_dir) if args.save_dir else None,
+        save_dir=Path(args.save_dir) if args.save_dir else None, accept_terms=accept,
     )
     port = args.port or DEFAULT_PORT
     server = serve(Proxy(cfg), args.host, port)
@@ -396,6 +437,9 @@ def main(argv: list[str] | None = None) -> None:
     p_pay.add_argument("--pick-miner", action="store_true", dest="pick_miner",
                        help="Let this wallet, not the gateway, choose the miner (by work on chain)")
     p_pay.add_argument("--save", help="Write the job and answer to this file, to `dispute` later")
+    p_pay.add_argument("--accept-terms", dest="accept_terms", metavar="VERSION",
+                       help="Accept the gateway's terms of this version without being asked "
+                       "(for scripts; read them first: GET <gateway>/v1/terms lists the links)")
     p_pay.set_defaults(func=cmd_pay)
 
     p_proxy = sub.add_parser("proxy", help="Serve an OpenAI-compatible endpoint on this machine that pays "
@@ -423,6 +467,9 @@ def main(argv: list[str] | None = None) -> None:
                          help="Let this wallet, not the gateway, choose the miner")
     p_proxy.add_argument("--save-dir", dest="save_dir",
                          help="Keep each job and answer here, to `dispute` later")
+    p_proxy.add_argument("--accept-terms", dest="accept_terms", metavar="VERSION",
+                         help="Accept the gateway's terms of this version (needed when the gateway "
+                         "requires terms and you haven't accepted them with `wallet pay`)")
     p_proxy.set_defaults(func=cmd_proxy)
 
     p_disp = sub.add_parser("dispute", help="Have an audit panel re-judge an answer saved with pay --save")

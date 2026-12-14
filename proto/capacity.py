@@ -2,10 +2,53 @@
 
 from __future__ import annotations
 
+import re
 import time
 from typing import Any
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
+
+# Uncatalogued weights are named by their file hash: "sha256:<64 lowercase hex>".
+# A catalogued model is named by its catalog `model_id`. See
+# docs/capacity-market.md, "Model ids".
+MODEL_HASH_PREFIX = "sha256:"
+_HEX64 = re.compile(r"^[0-9a-f]{64}$")
+
+
+def hash_model_id(sha256: str) -> str:
+    """The model id that names exactly the weights with this SHA-256."""
+    return MODEL_HASH_PREFIX + sha256.lower()
+
+
+def model_hash_of(model_id: str) -> str | None:
+    """The SHA-256 a `sha256:<hex>` model id names, or None for any other id."""
+    if not isinstance(model_id, str) or not model_id.startswith(MODEL_HASH_PREFIX):
+        return None
+    digest = model_id[len(MODEL_HASH_PREFIX):]
+    return digest if _HEX64.match(digest) else None
+
+
+def offer_serves(models: list[Any], model_id: str, pin: str | None = None) -> bool:
+    """Whether an offer's model list serves `model_id`. `models` holds
+    ModelOffer objects or their dicts.
+
+    * `sha256:<hex>`: some entry declares exactly that hash. The name is ignored.
+    * any other id: an entry has that name, and when the catalog pins a hash
+      (`pin`), the entry declares no hash or the same one. A declared hash that
+      differs from the pin is another build: it never stands in.
+    """
+    want = model_hash_of(model_id)
+    pin = pin.lower() if pin else None
+    for m in models:
+        name = m.get("model_id") if isinstance(m, dict) else m.model_id
+        h = m.get("gguf_sha256") if isinstance(m, dict) else m.gguf_sha256
+        h = h.lower() if isinstance(h, str) and h else None
+        if want is not None:
+            if h == want:
+                return True
+        elif name == model_id and (pin is None or h is None or h == pin):
+            return True
+    return False
 
 
 class ModelInfo(BaseModel):
@@ -26,9 +69,21 @@ class ModelInfo(BaseModel):
 
 
 class ModelOffer(BaseModel):
-    model_id: str
+    model_id: str  # a label; for uncatalogued weights only the hash names them
+    # SHA-256 of the weights file this miner loaded. Required for a model that
+    # is not in the gateway's catalog: it is what a payer asks for.
     gguf_sha256: str | None = None
     min_ram_gb: float = 0
+
+    @field_validator("gguf_sha256")
+    @classmethod
+    def _hex_hash(cls, v: str | None) -> str | None:
+        if v is None or v == "":
+            return None
+        v = v.strip().lower()
+        if not _HEX64.match(v):
+            raise ValueError("gguf_sha256 must be 64 hex characters")
+        return v
 
 
 class CapacityOffer(BaseModel):
@@ -64,11 +119,11 @@ class CapacityOffer(BaseModel):
         """Jobs per slot. 0 = idle; above 1 = requests are waiting."""
         return self.in_flight / max(1, self.parallel)
 
-    def supports(self, model_id: str, min_ram_gb: float) -> bool:
+    def supports(self, model_id: str, min_ram_gb: float, pin: str | None = None) -> bool:
         # RAM and VRAM both hold weights (llama.cpp splits layers across them).
         if self.ram_gb + self.vram_gb < min_ram_gb:
             return False
-        return any(m.model_id == model_id for m in self.models)
+        return offer_serves(self.models, model_id, pin)
 
 
 class Quote(BaseModel):

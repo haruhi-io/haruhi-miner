@@ -18,6 +18,12 @@ logged (DATA_DIR/ask_spend.jsonl, to enforce the daily limit); prompts and
 answers stay in memory for the page and are gone when the miner restarts.
 
 One question at a time: the chain holds one self-pay payment per address.
+
+Terms: when the gateway requires its terms (`GET /v1/terms`), the page shows
+the links and the version and asks you to type `I agree` before the first
+price; the accepted version is kept next to the wallet (`wallet.json.terms.json`,
+wallet/terms.py) and sent with every job. A new version asks again.
+`ASK_ACCEPT_TERMS=VERSION` accepts it without the page.
 """
 
 from __future__ import annotations
@@ -95,7 +101,9 @@ class AskService:
     def __init__(self, *, gateway: str, chain_url: str, payout_address: str,
                  wallet_path: Path | None, data_dir: Path,
                  client_factory: Callable[[float], Any] | None = None,
-                 clock: Callable[[], float] = time.time) -> None:
+                 clock: Callable[[], float] = time.time, accept_terms: str = "") -> None:
+        from wallet.terms import TermsStore, store_path_for
+
         self.gateway = gateway.rstrip("/")
         self.chain_url = chain_url.rstrip("/")
         self.address = payout_address
@@ -109,6 +117,10 @@ class AskService:
         self._history: list[dict[str, Any]] = []
         self._models: list[dict[str, Any]] = []
         self._models_at = 0.0
+        self.accept_terms_flag = accept_terms.strip()
+        self.terms_store = TermsStore(store_path_for(wallet_path) if wallet_path else data_dir / "terms.json")
+        self._terms: dict[str, Any] | None = None
+        self._terms_at = 0.0
 
     # ------------------------------------------------------------ state
     @property
@@ -184,6 +196,60 @@ class AskService:
             self._models, self._models_at = out, self._now()
         return out
 
+    # ------------------------------------------------------------ terms
+    def gateway_terms(self, fresh: bool = False) -> dict[str, Any] | None:
+        """The gateway's terms (cached 60 s); None if it can't be asked."""
+        from wallet.terms import fetch_terms
+
+        with self._lock:
+            if not fresh and self._terms is not None and self._now() - self._terms_at < 60:
+                return self._terms
+        with self._client(10.0) as c:
+            t = fetch_terms(self.gateway, c)
+        with self._lock:
+            self._terms, self._terms_at = t, self._now()
+        return t
+
+    def _accepted_version(self, terms: dict[str, Any] | None) -> str:
+        """The version to send, or raise AskError(428) if the terms still need accepting."""
+        from wallet.terms import TermsNotAccepted, resolve
+
+        try:
+            return resolve(terms, self.terms_store, self.accept_terms_flag, None)
+        except TermsNotAccepted:
+            raise AskError("This gateway asks you to accept its terms first (shown above). "
+                           "Nothing was paid.", 428) from None
+
+    def terms_status(self) -> dict[str, Any]:
+        try:
+            t = self.gateway_terms()
+        except Exception:  # noqa: BLE001 - shown on the page
+            t = None
+        if not t or not t.get("required"):
+            return {"required": False}
+        try:
+            self._accepted_version(t)
+            accepted = True
+        except AskError:
+            accepted = False
+        return {**t, "accepted": accepted}
+
+    def accept_terms(self, body: Any) -> dict[str, Any]:
+        """The person typed `I agree` for this version on the page."""
+        from wallet.terms import AGREE, agreed
+
+        if not isinstance(body, dict):
+            raise AskError("expected a JSON object")
+        if not agreed(str(body.get("text") or "")):
+            raise AskError(f"type '{AGREE}' to accept the terms; nothing was accepted")
+        t = self.gateway_terms(fresh=True)
+        if not t or not t.get("required"):
+            raise AskError("this gateway doesn't ask for terms right now", 409)
+        if str(body.get("version") or "") != str(t.get("version")):
+            raise AskError(f"the gateway's terms are now version {t.get('version')}; read them again", 409)
+        self.terms_store.accept(str(t.get("terms_url") or ""), str(t["version"]))
+        return self.terms_status()
+
     def status(self) -> dict[str, Any]:
         limits = load_limits(self.data_dir)
         out: dict[str, Any] = {
@@ -200,6 +266,7 @@ class AskService:
             out["models"] = self.models()
         except Exception as exc:  # noqa: BLE001 - shown on the page
             out["models"], out["models_error"] = [], f"can't list models: {type(exc).__name__}"
+        out["terms"] = self.terms_status()
         return out
 
     def _cap_atoms(self) -> int:
@@ -238,6 +305,7 @@ class AskService:
         if cap <= 0:
             raise AskError("your spending limit is used up (raise it below, or wait for the 24 hours to roll over)")
 
+        accept = self._accepted_version(self.gateway_terms())
         messages = [{"role": "user", "content": prompt}]
         job_id = uuid.uuid4().hex
         try:
@@ -247,7 +315,7 @@ class AskService:
                     raise AskError(f"can't read the chain tip from {self.chain_url}", 502)
                 prepared = prepare(self.gateway, address=self.address, messages=messages, model=model,
                                    max_tokens=max_tokens, temperature=TEMPERATURE, max_atoms=cap,
-                                   client=c, job_id=job_id, seed_height=tip)
+                                   client=c, job_id=job_id, seed_height=tip, accept_terms=accept)
             if prepared.get("bootstrap") and prepared.get("payment") is None:
                 # Before the chain asks for payments: a free job, nothing to sign.
                 pay = {"atoms": 0, "fee_atoms": 0, "bootstrap": True}
@@ -256,6 +324,13 @@ class AskService:
                                     max_tokens=max_tokens, temperature=TEMPERATURE, max_atoms=cap,
                                     job_id=job_id, tip_height=tip)
         except GatewayError as exc:
+            from wallet.terms import terms_from_error
+
+            if terms_from_error(exc) is not None:  # new version since we last looked
+                with self._lock:
+                    self._terms = None
+                raise AskError("This gateway's terms changed; accept the new version (shown above) "
+                               "to continue. Nothing was paid.", 428) from None
             raise AskError(_gateway_message(exc, paying=False), 402 if exc.status == 402 else 502) from None
         except SelfPayRefused as exc:
             raise AskError(str(exc), 409) from None
@@ -375,4 +450,5 @@ def from_env(*, gateway: str, chain_url: str, payout_address: str, wallet_path: 
     if os.getenv("ASK", "1").strip().lower() in ("0", "false", "no", "off"):
         return None
     return AskService(gateway=gateway, chain_url=chain_url, payout_address=payout_address,
-                      wallet_path=wallet_path, data_dir=data_dir)
+                      wallet_path=wallet_path, data_dir=data_dir,
+                      accept_terms=os.getenv("ASK_ACCEPT_TERMS", ""))

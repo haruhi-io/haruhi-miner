@@ -18,6 +18,9 @@ Safety:
 * It listens on 127.0.0.1 unless you pass `--host`.
 * The chain runs one job per paying address at a time, so requests are
   answered one after another.
+* A gateway that requires its terms gets them only if you accepted them,
+  with `--accept-terms VERSION` or earlier with `wallet pay` (kept in
+  `<wallet>.terms.json`). The proxy never accepts on your behalf.
 
 Not supported: streaming token by token (with `stream: true` the whole answer
 arrives as one chunk), tools/function calls, images, `n` > 1.
@@ -42,6 +45,7 @@ import httpx
 
 from wallet.keys import Keypair
 from wallet.selfpay import AUTO_MODELS, GatewayError, SelfPayRefused, pay_and_run
+from wallet.terms import terms_from_error
 
 ATOMS_PER_COIN = 100_000_000
 DEFAULT_PORT = 8402
@@ -71,6 +75,7 @@ class ProxyConfig:
     seal: bool = False
     pick_miner: bool = False
     save_dir: Path | None = None
+    accept_terms: str = ""  # the gateway's terms version accepted (--accept-terms or stored)
     log: Callable[[str], None] = field(default=lambda m: print(m, file=sys.stderr, flush=True))
 
 
@@ -187,10 +192,18 @@ class Proxy:
                     messages=messages, max_atoms=limit, model=model, max_tokens=max_tokens,
                     temperature=temperature, client=self.client, chain_url=self.cfg.chain_url,
                     seal=self.cfg.seal, pick_miner=True if self.cfg.pick_miner else None,
+                    accept_terms=self.cfg.accept_terms,
                 )
             except SelfPayRefused as exc:
                 raise BadRequest(str(exc), status=402, kind="payment_refused", code="payment_refused") from exc
             except GatewayError as exc:
+                if (terms := terms_from_error(exc)) is not None:
+                    raise BadRequest(
+                        f"the gateway requires its terms, version {terms['version']}, and this proxy hasn't "
+                        f"accepted them. Read {terms.get('terms_url')}, {terms.get('privacy_url')} and "
+                        f"{terms.get('risk_url')}, then restart the proxy with --accept-terms {terms['version']}. "
+                        "Nothing was paid.", status=428, kind="invalid_request_error",
+                        code="terms_not_accepted") from exc
                 raise BadRequest(str(exc), status=exc.status if exc.status >= 400 else 502,
                                  kind="api_error" if exc.status >= 500 else "invalid_request_error") from exc
             except httpx.HTTPError as exc:

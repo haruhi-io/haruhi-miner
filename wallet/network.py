@@ -1,7 +1,7 @@
 """Which Haruhi network this process is on: address prefix and BIP-44 coin type.
 
 Set NETWORK=mainnet | testnet | regtest (default regtest, same as chain.node).
-Every process that checks addresses must agree: chain, gateway, miner, portal,
+Every process that checks addresses must agree: chain, gateway, miner and
 wallet. testnet and regtest share the `testhrh` prefix and the standard
 testnet coin type 1, so a dev or test wallet can never make a mainnet address.
 """

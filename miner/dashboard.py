@@ -314,6 +314,8 @@ def make_handler(state: MinerState, restart: Callable[[], None]) -> type[BaseHTT
                     return self._json(200, ask.quote(body))
                 if action == "pay":
                     return self._json(200, ask.pay(body))
+                if action == "terms":
+                    return self._json(200, {"terms": ask.accept_terms(body)})
                 if action == "cancel":
                     ask.cancel()
                     return self._json(200, {"cancelled": True})
@@ -404,6 +406,11 @@ summary{cursor:pointer;color:var(--mute);margin-top:14px}
 <div class="grid">
  <section class="card wide" id="askcard" hidden><h2>Ask a model &middot; paid from this wallet</h2>
   <p class="note warn" id="askoff" hidden></p>
+  <div class="price" id="aterms" hidden>
+   <p id="atermstext"></p>
+   <label>Type <b>I agree</b> to accept<br><input type="text" id="aagree" autocomplete="off"></label>
+   <button class="primary" id="aaccept">Accept</button> <span class="note warn" id="atermserr"></span>
+  </div>
   <div id="askform">
    <textarea id="q" maxlength="8000" placeholder="Ask anything, or paste text to summarize, translate or explain."></textarea>
    <div class="askrow">
@@ -517,6 +524,11 @@ function estimate(){if(!ask)return;const m=ask.models.find(x=>x.id===$("amodel")
  if(THINKS[m.id]&&+$("alen").value<THINKS[m.id])t+=". This model thinks before it answers, so short lengths often cut the answer off: Medium or longer is safer.";
  $("aest").textContent=t}
 const SELF_ONLY_TEXT="Only your own miner serves this model right now, and a wallet can't pay itself. Pick another model.";
+function renderTerms(t){const need=!!(t&&t.required&&!t.accepted);$("aterms").hidden=!need;
+ if(need){const a=u=>'<a href="'+esc(u)+'" target="_blank" rel="noopener">'+esc(u)+'</a>';
+  $("atermstext").innerHTML='This gateway asks you to accept its terms (version <b>'+esc(t.version)+'</b>) before your first question. Read the '+
+  'terms of service ('+a(t.terms_url)+'), the privacy notice ('+a(t.privacy_url)+') and the risk notice ('+a(t.risk_url)+').'}
+ $("aquote").disabled=need||$("aquote").disabled;return need}
 function renderHistory(h){$("ahist").innerHTML=h.map(e=>'<div class="qa"><div class="q">'+esc(e.prompt)+'</div><div class="a">'+esc(e.answer)+'</div>'+
  (e.cut_off?'<p class="note warn">The answer hit the length limit and may be cut off. Ask again with a longer length.</p>':'')+'<p class="note">'+esc(MODEL_NAMES[e.model]||e.model)+' on '+esc(e.miner_id)+' &middot; paid '+esc(hrh(e.paid))+' &middot; '+esc(e.seconds)+' s &middot; '+
  (e.verified?'<span style="color:var(--ok)">proof checked</span>':'<span class="warn">proof problems: '+esc(e.problems.join("; "))+'</span>')+
@@ -531,17 +543,20 @@ async function loadAsk(first){let a;try{const r=await fetch("/api/ask");if(r.sta
  $("amodel").innerHTML=a.models.map(m=>'<option value="'+esc(m.id)+'">'+esc(MODEL_NAMES[m.id]||m.id)+(m.self_only?' (only your miner serves it)':'')+'</option>').join("");
  if(a.models.some(m=>m.id===keep&&!m.self_only))$("amodel").value=keep;else{const d=a.models.find(m=>m.default&&!m.self_only)||a.models.find(m=>!m.self_only);if(d)$("amodel").value=d.id}
  if(!a.models.length)$("aerr").textContent=a.models_error||"No model is being served right now.";
- renderHistory(a.history);estimate()}
+ renderHistory(a.history);estimate();renderTerms(a.terms)}
 function showQuote(q){quote=q;$("aconfirm").hidden=false;$("aquote").hidden=true;
  $("aprice").innerHTML='<b>'+esc(hrh(q.total))+'</b> for '+esc(MODEL_NAMES[q.model]||q.model)+' on miner <code>'+esc(q.miner_id)+'</code> ('+esc(hrh(q.to_miner))+' to the miner, '+esc(hrh(q.burned))+' burned). Charged only if the answer passes validation.';
  let left=Math.floor(q.expires_in);clearInterval(qtimer);
  const t=()=>{$("acount").textContent="price held for "+left+" s";if(left--<=0){clearInterval(qtimer);resetAsk();$("aerr").textContent="The price expired. Get a new one."}};t();qtimer=setInterval(t,1000)}
 function resetAsk(){quote=null;clearInterval(qtimer);$("aconfirm").hidden=true;$("aquote").hidden=false;$("await").hidden=true;
- ["aquote","apay","q","amodel","alen"].forEach(id=>$(id).disabled=false);estimate()}
+ ["aquote","apay","q","amodel","alen"].forEach(id=>$(id).disabled=false);estimate();if(ask)renderTerms(ask.terms)}
 $("amodel").onchange=estimate;$("alen").onchange=estimate;
 $("aquote").onclick=async()=>{$("aerr").textContent="";$("aquote").disabled=true;
  try{showQuote(await post("/api/ask/quote",{prompt:$("q").value,model:$("amodel").value,max_tokens:+$("alen").value}))}
- catch(e){$("aerr").textContent=e.message;resetAsk()}};
+ catch(e){$("aerr").textContent=e.message;resetAsk();loadAsk(false)}};
+$("aaccept").onclick=async()=>{$("atermserr").textContent="";
+ try{await post("/api/ask/terms",{version:ask&&ask.terms?ask.terms.version:"",text:$("aagree").value});$("aagree").value="";$("aquote").disabled=false;loadAsk(false)}
+ catch(e){$("atermserr").textContent=e.message}};
 $("acancel").onclick=async()=>{resetAsk();try{await post("/api/ask/cancel")}catch(e){}};
 $("apay").onclick=async()=>{if(!quote)return;clearInterval(qtimer);$("acount").textContent="";$("aerr").textContent="";
  ["apay","q","amodel","alen"].forEach(id=>$(id).disabled=true);$("acancel").hidden=true;$("await").hidden=false;

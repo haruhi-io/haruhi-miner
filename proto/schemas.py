@@ -44,8 +44,9 @@ class ChatCompletionRequest(BaseModel):
     # None -> gateway DEFAULT_MODEL; "pouw-auto" -> largest live within budget
     model: str | None = Field(
         default=None,
-        description="A model id from `GET /v1/models`. Omit it for the gateway's default model; "
-        "`pouw-auto` picks the largest model live right now that fits your budget.",
+        description="A model id from `GET /v1/models`: a catalog id, or `sha256:<64 hex>` for the "
+        "exact weights file (any model, catalogued or not). Omit it for the gateway's default model; "
+        "`pouw-auto` picks the largest catalogued model live right now that fits your budget.",
     )
     messages: list[ChatMessage] = Field(description="The conversation so far, oldest first.")
     temperature: float = Field(default=0.7, ge=0, le=2, description="Sampling temperature, 0 to 2.")
@@ -79,8 +80,9 @@ class InferenceJob(BaseModel):
     escrow_atoms: int = 0
     requester: str = "gateway"
     status: JobStatus = JobStatus.PENDING
-    # Work units per output token, set by the gateway from the registry
-    # (GO-LIVE 3.8). Not part of the commitment; miners ignore it.
+    # Work units per output token, set by the gateway from its catalog
+    # (GO-LIVE 3.8); 1 for an uncatalogued model. Not part of the commitment;
+    # miners ignore it.
     work_weight: int = 1
     # Extra burned to jump the queue (ROADMAP 4.11); included in escrow_atoms.
     priority_atoms: int = 0

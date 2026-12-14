@@ -202,6 +202,7 @@ Add any of these to the `docker run` command as `-e NAME=value`. Threads, batch 
 | `MINER_RAM_GB` | detected | RAM to advertise. Can only lower the detected amount |
 | `DASHBOARD` | 1 | Set to 0 to turn the dashboard off |
 | `ASK` | 1 | Set to 0 to turn the Ask box (paying for questions from this wallet) off |
+| `ASK_ACCEPT_TERMS` | (empty) | A gateway's terms version you have read and accept, so the Ask box doesn't ask you to type `I agree` for it. Only matters on a gateway that requires terms |
 
 ## Check your balance
 

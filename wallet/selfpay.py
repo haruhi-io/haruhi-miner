@@ -243,10 +243,13 @@ def prepare(
     job_id: str | None = None,
     miner_address: str = "",
     seed_height: int | None = None,
+    accept_terms: str = "",
 ) -> dict[str, Any]:
     """Step 1: ask the gateway for a job and the payment it needs. With
     `seal`, the gateway gets only the prompt's hash (proto/sealing.py).
-    `miner_address`: the miner this wallet chose (`rank_miners`)."""
+    `miner_address`: the miner this wallet chose (`rank_miners`).
+    `accept_terms`: the gateway's terms version the person accepted
+    (wallet/terms.py); a gateway that requires terms answers 428 without it."""
     import uuid
 
     payload: dict[str, Any] = {
@@ -257,6 +260,8 @@ def prepare(
     }
     if miner_address:
         payload["miner_address"] = miner_address
+    if accept_terms:
+        payload["accept_terms"] = accept_terms
     if seed_height is not None:
         payload["seed_height"] = seed_height  # the tip we read: no choice of draw left to the gateway
     if seal:
@@ -324,6 +329,7 @@ def rank_miners(chain_url: str, gateways: list[str], model: str, job_id: str, cl
     will try them: a draw weighted by each miner's recent work on chain,
     seeded by the chain tip and this job's id. Miners with no work on chain
     are left out (anyone can list an offer; work can't be faked for free)."""
+    from proto.capacity import offer_serves
     from proto.draw import weighted_rank
 
     pool = client.get(f"{chain_url.rstrip('/')}/work/pool")
@@ -337,7 +343,7 @@ def rank_miners(chain_url: str, gateways: list[str], model: str, job_id: str, cl
         except (httpx.HTTPError, ValueError):
             continue
         for o in offers:
-            if not any(m.get("model_id") == model for m in o.get("models") or []):
+            if not offer_serves(o.get("models") or [], model):  # sha256:<hex> matches by file hash
                 continue
             if seal and not (o.get("enc_pubkey") and o.get("node_pubkey")):
                 continue
@@ -395,6 +401,8 @@ def pay_and_run(
     seal: bool = False,
     pick_miner: bool | None = None,
     max_miner_skips: int = 2,
+    miner_address: str = "",
+    accept_terms: str = "",
 ) -> dict[str, Any]:
     """Prepare, check, sign, run, verify. `gateway` may be a list: the first
     that takes the job is used (no single gateway can lock you out).
@@ -403,7 +411,8 @@ def pay_and_run(
     wallet choose the miner; if the first choices are refused it tries at
     most `max_miner_skips` further ones, so a gateway can't walk you down the
     list to a miner of its own. Returns the completion with `pouw.verified`
-    = {"ok", "problems"} and `pouw.record` (keep it to `dispute` later)."""
+    = {"ok", "problems"} and `pouw.record` (keep it to `dispute` later).
+    `accept_terms`: the terms version accepted (sent with `prepare`)."""
     import uuid
 
     gateways = [gateway] if isinstance(gateway, str) else list(gateway)
@@ -415,8 +424,10 @@ def pay_and_run(
         tip = chain_tip([chain_url], client) if chain_url else None
         if chain_url and tip is None:
             raise SelfPayRefused(f"not signing: can't read the chain tip from {chain_url}")
-        choices: list[str] = [""]  # "" = the gateway chooses
-        if pick_miner:
+        # "" lets the gateway choose. A set address pays that miner only,
+        # which is how a wallet avoids paying out to itself.
+        choices: list[str] = [miner_address] if miner_address else [""]
+        if pick_miner and not miner_address:
             if not chain_url:
                 raise SelfPayRefused("not signing: choosing the miner needs a chain node (chain_url)")
             if model in AUTO_MODELS:
@@ -434,6 +445,7 @@ def pay_and_run(
                         gw, address=address, messages=messages, model=model, max_tokens=max_tokens,
                         temperature=temperature, max_atoms=max_atoms, priority_atoms=priority_atoms,
                         client=client, seal=seal, job_id=job_id, miner_address=miner, seed_height=tip,
+                        accept_terms=accept_terms,
                     )
                     gateway = gw
                     break

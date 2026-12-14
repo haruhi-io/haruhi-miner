@@ -45,6 +45,8 @@ class FakeNetwork:
         self.offers = [{"payout_address": miner_address, "models": [{"model_id": "pouw-cpu-8b"}]}]
         self.jobs: dict[str, dict] = {}
         self.ran: list[dict] = []
+        self.terms_version = ""             # set: the gateway requires its terms
+        self.prepared_with: list[dict] = []
 
     def __call__(self, timeout: float):
         return self
@@ -71,12 +73,23 @@ class FakeNetwork:
             return FakeResponse(200, {"offers": self.offers})
         if url == f"{CHAIN}/health":
             return FakeResponse(200, {"height": 500})
+        if url == f"{GW}/v1/terms":
+            return FakeResponse(200, self.terms())
         raise AssertionError(f"unexpected GET {url}")
+
+    def terms(self) -> dict:
+        return {"required": bool(self.terms_version), "version": self.terms_version or None,
+                "terms_url": "https://haruhi.io/terms", "privacy_url": "https://haruhi.io/abuse",
+                "risk_url": "https://haruhi.io/risk", "accept_field": "accept_terms"}
 
     def post(self, url: str, json=None):
         if url == f"{GW}/v1/jobs":
+            self.prepared_with.append(json)
             if self.prepare_error:
                 return FakeResponse(*self.prepare_error)
+            if self.terms_version and json.get("accept_terms") != self.terms_version:
+                return FakeResponse(428, {"detail": {"error": "terms_not_accepted", "message": "accept",
+                                                     **self.terms()}})
             from proto.schemas import ChatMessage, prompt_from_messages
 
             prompt = prompt_from_messages([ChatMessage(**m) for m in json["messages"]])
