@@ -37,12 +37,15 @@ from typing import Any
 
 import httpx
 
-from proto.schemas import ChatMessage, InferenceJob, JobResult, prompt_from_messages
+from proto.schemas import (
+    DEFAULT_JOB_KIND, ChatMessage, InferenceJob, JobResult, canonical_job_params, job_accepted,
+    prompt_from_messages,
+)
 from proto.signing import miner_id_of, result_message, validator_address, verify, vote_message
 from proto.units import hrh
-from wallet.address import is_valid_address
-from wallet.keys import Keypair
-from wallet.tx import TransferTx, build_signed_transfer
+from haruhi_wallet.address import is_valid_address
+from haruhi_wallet.keys import Keypair
+from haruhi_wallet.tx import TransferTx, build_signed_transfer
 
 AUTO_MODELS = {None, "", "pouw-auto"}
 
@@ -108,8 +111,17 @@ def check_request(
         refuse("job ids disagree")
     if job_id is not None and job.get("job_id") != job_id:
         refuse("the gateway replaced the job id this wallet chose")
+    kind = job.get("job_kind", "text")
+    try:
+        kind_params = canonical_job_params(job.get("params", {}))
+    except (TypeError, ValueError) as exc:
+        refuse(str(exc))
+    if not job_accepted(kind, kind_params):
+        refuse(f"this network only accepts text jobs, not {kind!r}")
     commitment = InferenceJob(
         job_id=job["job_id"],
+        job_kind=kind,
+        params=kind_params,
         model_id=job["model_id"],
         prompt=job.get("prompt", ""),
         prompt_sha256=job.get("prompt_sha256", ""),
@@ -141,10 +153,12 @@ def sign_request(pay: dict[str, Any], keypair: Keypair) -> TransferTx:
 
 
 def verify_answer(completion: dict[str, Any], job_commitment: str, chain_url: str | None = None,
-                  client: httpx.Client | None = None, seed_height: int | None = None) -> list[str]:
+                  client: httpx.Client | None = None, seed_height: int | None = None,
+                  job_kind: str = DEFAULT_JOB_KIND) -> list[str]:
     """Problems with an answer's proof ([] = verified). With `chain_url`, also
     checks the voters are the committee the chain drew for this job.
-    `seed_height`: the seed block of the job you signed for."""
+    `seed_height`: the seed block of the job you signed for. `job_kind`: the
+    kind you signed for; the miner's receipt must name the same one."""
     from proto.signing import bind_seed
 
     p = (completion.get("pouw") or {}).get("proof")
@@ -160,7 +174,10 @@ def verify_answer(completion: dict[str, Any], job_commitment: str, chain_url: st
         problems.append("the answer text is not what the miner signed")
     if p["job_commitment"] != job_commitment:
         problems.append("the proof is for a different job")
+    if p.get("job_kind", job_kind) != job_kind:
+        problems.append(f"the miner signed for a {p.get('job_kind')!r} job, not {job_kind!r}")
     msg = result_message(job_id=completion["pouw"]["job_id"], job_commitment=p["job_commitment"],
+                         job_kind=job_kind,
                          model_id=p["model_id"], output_hash=p["output_hash"],
                          tokens_generated=p["tokens_generated"], payout_address=p["payout_address"],
                          trace_root=p.get("trace_root") or "", trace_len=int(p.get("trace_len") or 0))

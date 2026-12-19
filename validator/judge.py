@@ -30,7 +30,7 @@ import os
 import re
 from collections import Counter, OrderedDict
 
-from proto.schemas import Attestation, InferenceJob, JobResult, ValidatorVote
+from proto.schemas import Attestation, InferenceJob, JobResult, ValidatorVote, job_accepted
 
 _WORD = re.compile(r"\w+", re.UNICODE)
 _ROLE = re.compile(r"^\s*(system|user|assistant)\s*:\s*", re.IGNORECASE | re.MULTILINE)
@@ -108,7 +108,7 @@ class JudgeValidator:
         min_similarity: float = 0.05,
         min_chars: int = 24,  # kept for compatibility; short answers are no longer penalized
         memory: int = 5000,
-        keypair=None,  # wallet.keys.Keypair: sign votes as that address (GO-LIVE 3.1)
+        keypair=None,  # haruhi_wallet.keys.Keypair: sign votes as that address (GO-LIVE 3.1)
         checker=None,  # MinerWorker.spot_check: recompute logits with this machine's model
     ) -> None:
         self.keypair = keypair
@@ -245,6 +245,10 @@ class JudgeValidator:
         return vote, True
 
     def _judge(self, job: InferenceJob, result: JobResult, audit: bool = False) -> ValidatorVote:
+        if not job_accepted(job.job_kind, job.params):
+            return self._vote(job, False, 0.0, f"this network only judges text jobs, not {job.job_kind!r}")
+        if result.job_kind != job.job_kind:
+            raise _Unsound("job_kind mismatch")
         if result.job_id != job.job_id:
             raise _Unsound("job_id mismatch")
         if JobResult.hash_output(result.output_text) != result.output_hash:
@@ -304,6 +308,7 @@ def quorum_from_votes(
     threshold: float = 0.67,
     payout_address: str = "",
     work_units: int = 0,
+    job_kind: str = "text",
 ) -> Attestation:
     if not votes:
         return Attestation(
@@ -315,6 +320,7 @@ def quorum_from_votes(
             accept_ratio=0.0,
             payout_address=payout_address,
             work_units=work_units,
+            job_kind=job_kind,
         )
     accepts = sum(1 for v in votes if v.accept)
     ratio = accepts / len(votes)
@@ -327,4 +333,5 @@ def quorum_from_votes(
         accept_ratio=ratio,
         payout_address=payout_address,
         work_units=work_units,
+        job_kind=job_kind,
     )

@@ -17,8 +17,8 @@ def signed_message(path: str, ts: str, body: bytes) -> bytes:
 
 
 def sign_headers(keypair, path: str, body: bytes, now: float | None = None) -> dict[str, str]:
-    """Headers a validator sends (keypair: wallet.keys.Keypair)."""
-    from wallet.keys import sign_message
+    """Headers a validator sends (keypair: haruhi_wallet.keys.Keypair)."""
+    from haruhi_wallet.keys import sign_message
 
     ts = str(int(now if now is not None else time.time()))
     return {

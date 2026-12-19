@@ -13,7 +13,7 @@ from typing import Any
 
 from collections import OrderedDict
 
-from proto.schemas import InferenceJob, JobResult
+from proto.schemas import InferenceJob, JobResult, job_accepted
 
 
 class ModelNotServedError(ValueError):
@@ -259,7 +259,7 @@ class MinerWorker:
         """This miner's own Haruhi address (MINER_ADDRESS on the miner's machine)."""
         addr = self._payout_address if self._payout_address is not None else os.getenv("MINER_ADDRESS", "")
         if addr:
-            from wallet.address import is_valid_address
+            from haruhi_wallet.address import is_valid_address
 
             if not is_valid_address(addr):
                 # The chain credits rewards to the string as given, so refuse before any work is done.
@@ -366,6 +366,8 @@ class MinerWorker:
                 output_text="", tokens_generated=0, latency_ms=0.0,
                 metrics={"reveal": self.reveal(job.reveal_job_id, job.reveal_positions)},
             )
+        if not job_accepted(job.job_kind, job.params):
+            raise ValueError(f"this miner only runs text jobs, not {job.job_kind!r}")
         if self._llm is not None and job.model_id and job.model_id not in self.served_model_ids():
             # Never answer for a model this machine is not running.
             raise ModelNotServedError(
@@ -415,6 +417,7 @@ class MinerWorker:
             job_id=job.job_id,
             miner_id=self.miner_id,
             model_id=job.model_id or self.model_id,
+            job_kind=job.job_kind,
             output_text=output,
             tokens_generated=tokens,
             latency_ms=latency_ms,

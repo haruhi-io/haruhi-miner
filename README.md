@@ -106,7 +106,13 @@ The limits are checked when you ask for a price and again when you pay, so lower
 
 Only the amounts you spend are written to disk (`/data/ask_spend.jsonl`, to enforce the daily limit). Your questions and answers are kept in memory for the page and are gone when the miner restarts.
 
-The Ask box only works when the payout key is in the miner's volume. If you set `MINER_ADDRESS` to an address from another wallet, the page says it can't pay. Add `-e ASK=0` to the start command to turn the Ask box off entirely.
+The Ask box pays with the payout key. If you set `MINER_ADDRESS` to an address from another wallet, the box asks you for that wallet file instead. You can provide it in three ways:
+
+- **Browse this miner's files.** The page lists folders on the miner itself, so this also works on a machine with no screen: open the dashboard through an SSH tunnel (`ssh -L 8765:127.0.0.1:8765 your-miner`). In Docker the list shows the container, so mount the file in first (`-v ~/keys/wallet.json:/keys/wallet.json:ro`).
+- **Choose from this computer.** This opens your browser's file dialog. The miner keeps the key in memory until it restarts. If you tick *Remember*, it also saves a copy in its data folder that only you can read. An encrypted file stays encrypted in that copy, and on mainnet the miner won't save an unencrypted one.
+- **Set `ASK_WALLET=/path/to/wallet.json`.** This needs no page at all.
+
+The file must hold the payout address's key. If the file is encrypted, the page asks for its passphrase. The passphrase is never saved, so the page asks again after each restart unless `HARUHI_PASSPHRASE_FILE` holds it. Add `-e ASK=0` to the start command to turn the Ask box off entirely.
 
 ## Send coins to another wallet
 
@@ -206,7 +212,9 @@ Your wallet's private key lives in the `haruhi-miner` Docker volume. Back it up:
 docker cp haruhi-miner:/data/wallet.json ./haruhi-wallet-backup.json
 ```
 
-If you'd rather be paid to an address you already have (for example from the [Haruhi wallet](https://github.com/haruhi-io/haruhi-wallet)), add `-e MINER_ADDRESS=<your address>` to the command. Then the volume only holds your miner key.
+**This is a hot wallet.** Its key sits on a computer that is online all day, running a web page that can show the seed phrase. That's fine for collecting rewards and paying for questions, but don't keep savings in it. For coins you want to keep, make a cold address with `haruhi-wallet cold` from the [Haruhi wallet](https://github.com/haruhi-io/haruhi-wallet) on a computer that stays offline. Then move coins there with **Send coins**, or have rewards paid straight to it (below).
+
+If you'd rather be paid to an address you already have (for example from the [Haruhi wallet](https://github.com/haruhi-io/haruhi-wallet)), add `-e MINER_ADDRESS=<your address>` to the command. Then the volume only holds your miner key. The Ask and Send boxes spend from the payout address, so they would need its key on this computer. If that address is cold, don't give them its wallet file. Leave them off with `-e ASK=0`, or keep the built-in hot wallet and move coins to cold storage from time to time.
 
 ### Encrypting your keys
 
@@ -235,6 +243,7 @@ Add any of these to the `docker run` command as `-e NAME=value`. The model, thre
 | `MINER_RAM_GB` | detected | RAM to advertise. Can only lower the detected amount |
 | `DASHBOARD` | 1 | Set to 0 to turn the dashboard off |
 | `ASK` | 1 | Set to 0 to turn the Ask box (paying for questions from this wallet) off |
+| `ASK_WALLET` | (empty) | Wallet file holding the payout key, for the Ask box when `MINER_ADDRESS` comes from another wallet. You can also pick the file on the dashboard |
 | `ASK_ACCEPT_TERMS` | (empty) | A gateway's terms version you have read and accept, so the Ask box doesn't ask you to type `I agree` for it. Only matters on a gateway that requires terms |
 
 ## Check your balance
@@ -297,5 +306,7 @@ Ask on the [Haruhi Discord](https://discord.gg/3xyjzrzSRB). It's also where test
 ## About this repository
 
 This is the miner's code, published so you can read what you run. A sync script copies it from the Haruhi node repository. Please open issues here. Pull requests against the copied folders will be overwritten on the next sync.
+
+Keys, addresses, seed phrases, wallet files and signed transfers aren't in this repository. They come from the [Haruhi wallet](https://github.com/haruhi-io/haruhi-wallet) release named in `requirements.txt`, pinned by its SHA-256, so the miner signs with exactly the code published there.
 
 License: Apache 2.0.

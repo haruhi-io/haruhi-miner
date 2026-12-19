@@ -1,6 +1,9 @@
 pydantic>=2.9.0
 httpx>=0.27.0
 cryptography>=51.0.0
+# Keys, addresses, seed phrases, wallet files and transfers come from the
+# haruhi-io/haruhi-wallet release, pinned by hash: pip refuses any other file.
+haruhi-wallet @ https://github.com/haruhi-io/haruhi-wallet/releases/download/v0.6.0/haruhi_wallet-0.6.0-py3-none-any.whl#sha256=d862df15f5f05aa0c8cee09ccb9c00412ff566336a438ea7e6009a9899899506
 huggingface_hub>=0.26.0
 psutil>=5.9.0
 # llama-cpp-python is built in the Dockerfile. Without Docker, install it

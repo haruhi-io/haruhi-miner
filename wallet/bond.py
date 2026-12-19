@@ -18,9 +18,9 @@ import time
 
 from pydantic import BaseModel, Field
 
-from wallet.address import AddressError, address_payload, is_valid_address, pubkey_hash
-from wallet.keys import Keypair, sign_message, verify_message
-from wallet.tx import TxValidationResult
+from haruhi_wallet.address import AddressError, address_payload, is_valid_address, pubkey_hash
+from haruhi_wallet.keys import Keypair, sign_message, verify_message
+from haruhi_wallet.tx import TxValidationResult
 
 KINDS = ("bond", "unbond")
 

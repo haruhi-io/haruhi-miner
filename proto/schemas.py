@@ -11,6 +11,54 @@ from typing import Any
 
 from pydantic import BaseModel, Field
 
+# The only job kinds a node accepts in a block. A constant, not an
+# environment setting: adding a kind is a code release that node operators
+# choose to run (docs/JOB-KINDS.md).
+ACCEPTED_JOB_KINDS = frozenset({"text"})
+DEFAULT_JOB_KIND = "text"
+
+
+def job_kind_accepted(kind: object) -> bool:
+    """True only for a string this network will mine, judge and pay for."""
+    return type(kind) is str and kind in ACCEPTED_JOB_KINDS
+
+
+# Kind-specific parameters, always in the commitment. Text jobs use {}.
+# `image_sha256` is the hash of the exact image bytes for a later vision kind
+# (docs/JOB-KINDS.md). Unknown keys are refused so a reveal can't put free-form
+# data on chain.
+ALLOWED_JOB_PARAM_KEYS = frozenset({"image_sha256"})
+_HEX64 = frozenset("0123456789abcdef")
+
+
+def canonical_job_params(params: object) -> dict[str, str]:
+    """Strictly typed kind parameters, or TypeError / ValueError."""
+    if params is None:
+        params = {}
+    if type(params) is not dict:
+        raise TypeError("job params must be an object")
+    out: dict[str, str] = {}
+    for key, value in params.items():
+        if type(key) is not str or key not in ALLOWED_JOB_PARAM_KEYS:
+            raise ValueError(f"unknown job param {key!r}")
+        if key == "image_sha256":
+            if type(value) is not str or len(value) != 64 or any(c not in _HEX64 for c in value):
+                raise ValueError("params.image_sha256 must be 64 lowercase hex characters")
+            out[key] = value
+    return out
+
+
+def job_accepted(kind: object, params: object = None) -> bool:
+    """True only for work this network will mine, judge and pay for."""
+    if not job_kind_accepted(kind):
+        return False
+    try:
+        canon = canonical_job_params(params)
+    except (TypeError, ValueError):
+        return False
+    # Text jobs carry no image and no other kind parameters.
+    return kind == "text" and canon == {}
+
 
 class JobStatus(str, Enum):
     PENDING = "pending"
@@ -72,6 +120,11 @@ class ChatCompletionRequest(BaseModel):
 
 class InferenceJob(BaseModel):
     job_id: str = Field(default_factory=lambda: str(uuid.uuid4()))
+    # What kind of work this is. Only "text" is accepted (docs/JOB-KINDS.md).
+    # Always in the commitment, so a payment and every vote cover it.
+    job_kind: str = DEFAULT_JOB_KIND
+    # Kind-specific parameters. Always in the commitment. Text jobs use {}.
+    params: dict[str, Any] = Field(default_factory=dict)
     model_id: str
     prompt: str
     temperature: float = 0.7
@@ -120,17 +173,20 @@ class InferenceJob(BaseModel):
         """Over the prompt's hash and the public parameters, so the chain can
         recompute it from a spot-check reveal without seeing the prompt."""
         return job_inner_commitment(
-            job_id=self.job_id, model_id=self.model_id,
+            job_id=self.job_id, job_kind=self.job_kind, model_id=self.model_id,
             prompt_sha256=self.prompt_sha256 or hashlib.sha256(self.prompt.encode("utf-8")).hexdigest(),
             temperature=self.temperature, max_tokens=self.max_tokens, sample_seed=self.sample_seed,
+            params=self.params,
         )
 
     def public_params(self) -> dict[str, Any]:
         """Everything in the commitment but the prompt itself."""
         return {
+            "job_kind": self.job_kind,
             "model_id": self.model_id,
             "prompt_sha256": self.prompt_sha256 or hashlib.sha256(self.prompt.encode("utf-8")).hexdigest(),
             "temperature": self.temperature, "max_tokens": self.max_tokens, "sample_seed": self.sample_seed,
+            "params": canonical_job_params(self.params),
         }
 
     def opened(self, prompt: str) -> "InferenceJob":
@@ -143,11 +199,12 @@ class InferenceJob(BaseModel):
         return self.model_copy(update={"prompt": prompt})
 
 
-def job_inner_commitment(*, job_id: str, model_id: str, prompt_sha256: str, temperature: float,
-                         max_tokens: int, sample_seed: int = -1) -> str:
+def job_inner_commitment(*, job_id: str, job_kind: str, model_id: str, prompt_sha256: str, temperature: float,
+                         max_tokens: int, sample_seed: int = -1, params: object = None) -> str:
     payload: dict[str, Any] = {
-        "job_id": job_id, "model_id": model_id, "prompt_sha256": prompt_sha256,
+        "job_id": job_id, "job_kind": job_kind, "model_id": model_id, "prompt_sha256": prompt_sha256,
         "temperature": float(temperature), "max_tokens": int(max_tokens),
+        "params": canonical_job_params(params),
     }
     if sample_seed >= 0:
         payload["sample_seed"] = int(sample_seed)
@@ -159,6 +216,7 @@ class JobResult(BaseModel):
     job_id: str
     miner_id: str
     model_id: str
+    job_kind: str = DEFAULT_JOB_KIND
     output_text: str
     output_hash: str
     tokens_generated: int
@@ -183,6 +241,7 @@ class JobResult(BaseModel):
 
     @staticmethod
     def hash_output(text: str) -> str:
+        """SHA-256 of the output's bytes. For text that is its UTF-8."""
         return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
     @classmethod
@@ -197,11 +256,13 @@ class JobResult(BaseModel):
         latency_ms: float,
         metrics: dict[str, Any] | None = None,
         payout_address: str = "",
+        job_kind: str = DEFAULT_JOB_KIND,
     ) -> JobResult:
         return cls(
             job_id=job_id,
             miner_id=miner_id,
             model_id=model_id,
+            job_kind=job_kind,
             output_text=output_text,
             output_hash=cls.hash_output(output_text),
             tokens_generated=tokens_generated,
@@ -214,8 +275,8 @@ class JobResult(BaseModel):
         from proto.signing import result_message
 
         return result_message(
-            job_id=self.job_id, job_commitment=self.job_commitment, model_id=self.model_id,
-            output_hash=self.output_hash, tokens_generated=self.tokens_generated,
+            job_id=self.job_id, job_commitment=self.job_commitment, job_kind=self.job_kind,
+            model_id=self.model_id, output_hash=self.output_hash, tokens_generated=self.tokens_generated,
             payout_address=self.payout_address, trace_root=self.trace_root, trace_len=self.trace_len,
         )
 
@@ -309,6 +370,7 @@ class Attestation(BaseModel):
     # Bound into work_root: who gets paid and how much work it counts as.
     payout_address: str = ""
     work_units: int = 0
+    job_kind: str = DEFAULT_JOB_KIND
     # Proof the chain checks itself once signed work is active (GO-LIVE 3.1):
     # the miner's signed receipt and the block whose hash drew the committee.
     job_commitment: str = ""
@@ -332,6 +394,7 @@ class Attestation(BaseModel):
             accept_ratio=self.accept_ratio,
             payout_address=self.payout_address,
             work_units=self.work_units,
+            job_kind=self.job_kind,
         )
 
 
@@ -344,8 +407,15 @@ def work_root_of(
     accept_ratio: float,
     payout_address: str,
     work_units: int,
+    job_kind: str,
 ) -> str:
-    """Hash of one attested job. The chain recomputes this from stored fields."""
+    """Hash of one attested job. The chain recomputes this from stored fields.
+
+    `work_units` is the billable units of the job's kind. For text that is
+    output tokens, capped at `max_tokens`, times the work weight.
+    """
+    if type(job_kind) is not str:
+        raise TypeError("job_kind must be a string")
     payload = {
         "job_id": job_id,
         "miner_id": miner_id,
@@ -354,6 +424,7 @@ def work_root_of(
         "accept_ratio": round(accept_ratio, 6),
         "payout_address": payout_address,
         "work_units": int(work_units),
+        "job_kind": job_kind,
     }
     raw = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()
     return hashlib.sha256(raw).hexdigest()

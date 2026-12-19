@@ -82,7 +82,7 @@ def payout_address(data_dir: Path, log=print) -> str:
     addr = os.getenv("MINER_ADDRESS", "").strip()
     if addr:
         return addr
-    from wallet.store import WalletStore
+    from haruhi_wallet.store import WalletStore
 
     path = data_dir / "wallet.json"
     store = WalletStore(path)
@@ -155,7 +155,7 @@ def main(argv: list[str] | None = None) -> int:
     )
     wallet = _local_wallet_for(address, data_dir / "wallet.json")
     if wallet is not None:
-        from wallet.store import WalletStore
+        from haruhi_wallet.store import WalletStore
 
         store = WalletStore(wallet)
         worker.authorize_payout(store.keypair(next(a.label for a in store.accounts if a.address == address)))
@@ -250,7 +250,7 @@ def _start_validator(address: str, data_dir: Path, gateways: list[str], stop: th
         print("[validator] off: the payout key is not on this machine (MINER_ADDRESS is external)")
         return
     from validator.pull_client import ValidatorClient
-    from wallet.store import WalletStore
+    from haruhi_wallet.store import WalletStore
 
     store = WalletStore(wallet)
     label = next(a.label for a in store.accounts if a.address == address)
@@ -263,7 +263,7 @@ def _local_wallet_for(address: str, wallet: Path) -> Path | None:
     """The local wallet file, if it holds the payout key (MINER_ADDRESS may be anyone's)."""
     if not wallet.is_file():
         return None
-    from wallet.store import WalletStore
+    from haruhi_wallet.store import WalletStore
 
     try:
         return wallet if any(a.address == address for a in WalletStore(wallet).accounts) else None

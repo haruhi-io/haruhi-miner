@@ -10,8 +10,8 @@ from pathlib import Path
 
 import httpx
 
-from wallet.address import is_valid_address
-from wallet.store import WalletStore
+from haruhi_wallet.address import is_valid_address
+from haruhi_wallet.store import WalletStore
 
 ATOMS_PER_COIN = 100_000_000
 # The chain's default MIN_TX_FEE_ATOMS (chain/node.py); a send below it is refused.
@@ -116,8 +116,8 @@ def cmd_validate(args: argparse.Namespace) -> None:
 
 
 def cmd_send(args: argparse.Namespace) -> None:
-    from wallet.keys import Keypair
-    from wallet.tx import build_signed_transfer
+    from haruhi_wallet.keys import Keypair
+    from haruhi_wallet.tx import build_signed_transfer
 
     store = _store(args.wallet)
     acct = store.get(label=args.label)
@@ -364,7 +364,7 @@ def cmd_encrypt(args: argparse.Namespace) -> None:
     The current passphrase (if the file is already encrypted) comes from
     HARUHI_PASSPHRASE_FILE or a prompt; the new one from --new-passphrase-file
     or a prompt."""
-    from wallet import keyfile
+    from haruhi_wallet import keyfile
 
     path = Path(args.file or getattr(args, "wallet", None) or os.getenv("WALLET_PATH", "data/wallet.json"))
     if not path.exists():

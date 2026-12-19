@@ -12,7 +12,7 @@ from types import SimpleNamespace
 
 from miner import ask, dashboard
 from proto.schemas import InferenceJob
-from wallet.store import WalletStore
+from haruhi_wallet.store import WalletStore
 
 GW = "https://gw.example"
 CHAIN = "https://gw.example/chain"
@@ -350,7 +350,7 @@ class SendTests(unittest.TestCase):
         self.tmp.cleanup()
 
     def test_review_signs_nothing_then_send_signs_exactly_that(self) -> None:
-        from wallet.tx import TransferTx, verify_transfer
+        from haruhi_wallet.tx import TransferTx, verify_transfer
 
         r = self.svc.send_check({"to": self.dest, "coins": "12.5", "memo": "tag 42"})
         self.assertEqual((r["atoms"], r["fee_atoms"], r["total_atoms"]), (1_250_000_000, 1000, 1_250_001_000))
@@ -390,8 +390,8 @@ class SendTests(unittest.TestCase):
             with self.subTest(to=to), self.assertRaises(ask.AskError) as cm:
                 self.svc.send_check({"to": to, "coins": "1"})
             self.assertIn(why, str(cm.exception))
-        from wallet.address import address_payload
-        from wallet.bech32 import encode_segwit_style
+        from haruhi_wallet.address import address_payload
+        from haruhi_wallet.bech32 import encode_segwit_style
 
         other_net = "haruhi" if self.dest.startswith("testhrh1") else "testhrh"
         elsewhere = encode_segwit_style(other_net, 1, address_payload(self.dest))

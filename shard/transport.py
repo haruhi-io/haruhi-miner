@@ -1,7 +1,7 @@
 """Encrypted, authenticated links between nodes. Post-quantum.
 
 Every node has a long-term identity key, Ed25519 and ML-DSA-65 together
-(wallet/keys.py). Its node_id is the public key in hex, so "who am I talking to" is the same question as "whose key signed
+(haruhi_wallet/keys.py). Its node_id is the public key in hex, so "who am I talking to" is the same question as "whose key signed
 this". Two nodes open a session with a two-message handshake:
 
     initiator -> responder   hello:  I_static, I_x, I_kem, sig_I(ctx | I_x | I_kem)
@@ -56,7 +56,7 @@ from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 
 from chain.p2p import NETWORK_MAGIC
-from wallet.keys import (
+from haruhi_wallet.keys import (
     KEY_ALGO,
     PUBLIC_KEY_BYTES,
     SEED_BYTES,
@@ -129,12 +129,12 @@ class NodeIdentity:
     @classmethod
     def load_or_create(cls, path: str | Path) -> "NodeIdentity":
         """Encrypted with the key passphrase when one is available
-        (wallet/keyfile.py), and always on mainnet.
+        (haruhi_wallet/keyfile.py), and always on mainnet.
 
         A file from an older key format keeps its seed, but the seed now
         makes a different key, so the node gets a new node_id; the file is
         rewritten to say so."""
-        from wallet import keyfile
+        from haruhi_wallet import keyfile
 
         p = Path(path)
         if p.exists():
@@ -152,7 +152,7 @@ class NodeIdentity:
         return ident
 
     def _write(self, p: Path, sealer=None) -> None:
-        from wallet import keyfile
+        from haruhi_wallet import keyfile
 
         keyfile.write_json(p, {"algo": KEY_ALGO, "node_id": self.node_id, "seed": self.seed.hex()}, sealer)
 

@@ -14,7 +14,7 @@ from types import SimpleNamespace
 from unittest import mock
 
 from miner import dashboard
-from wallet.store import WalletStore
+from haruhi_wallet.store import WalletStore
 
 
 class FakeBalanceHTTP:
@@ -203,6 +203,26 @@ class ServerTests(unittest.TestCase):
         self.state.wallet_path = None
         self.assertEqual(self.req("POST", "/api/seed", {})[0], 404)
         self.assertFalse(json.loads(self.req("GET", "/api/status")[1])["has_seed"])
+
+    def test_wallet_download_and_reveal(self) -> None:
+        s = json.loads(self.req("GET", "/api/status")[1])
+        self.assertTrue(s["wallet_can_download"])
+        code, raw = self.req("POST", "/api/wallet/download", {})
+        self.assertEqual(code, 200)
+        self.assertEqual(raw, (self.dir / "wallet.json").read_bytes())
+        self.assertEqual(self.req("POST", "/api/wallet/download", {}, headers={"Origin": "https://evil.example"})[0], 403)
+        with mock.patch.object(dashboard, "can_reveal_folder", return_value=False):
+            self.assertFalse(json.loads(self.req("GET", "/api/status")[1])["wallet_can_reveal"])
+            self.assertEqual(self.req("POST", "/api/wallet/reveal", {})[0], 409)
+        with mock.patch.object(dashboard, "can_reveal_folder", return_value=True), \
+                mock.patch.object(dashboard, "reveal_wallet_folder") as reveal:
+            self.assertTrue(json.loads(self.req("GET", "/api/status")[1])["wallet_can_reveal"])
+            self.assertEqual(self.req("POST", "/api/wallet/reveal", {})[0], 200)
+            reveal.assert_called_once_with(self.dir / "wallet.json")
+        self.state.wallet_path = None
+        s = json.loads(self.req("GET", "/api/status")[1])
+        self.assertFalse(s["wallet_can_download"])
+        self.assertEqual(self.req("POST", "/api/wallet/download", {})[0], 404)
 
     def test_settings_saved_and_flag_restart(self) -> None:
         code, raw = self.req("POST", "/api/settings", {"n_threads": 2})

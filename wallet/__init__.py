@@ -1,10 +1,6 @@
-from wallet.address import AddressError, generate_keypair, is_valid_address, pubkey_to_address
-from wallet.keys import Keypair
+"""Node-side wallet tools: self-pay, the local proxy, bonds, HTLC swaps, refills, terms, the CLI.
 
-__all__ = [
-    "AddressError",
-    "Keypair",
-    "generate_keypair",
-    "is_valid_address",
-    "pubkey_to_address",
-]
+Keys, addresses, seed phrases, wallet files and signed transfers come from the
+`haruhi_wallet` package (the public haruhi-io/haruhi-wallet repo), pinned in
+requirements.txt. This repo keeps no copy of that code.
+"""

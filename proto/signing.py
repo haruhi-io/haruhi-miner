@@ -2,7 +2,7 @@
 
 Every message is domain-separated JSON (sorted keys, no spaces) so a
 signature for one purpose can never be replayed as another. All keys are
-Ed25519 and ML-DSA-65 together (post-quantum, wallet/keys.py):
+Ed25519 and ML-DSA-65 together (post-quantum, haruhi_wallet/keys.py):
 
 * a **miner** signs its result with its node key (the one its pull requests
   are signed with; its miner id is `m-<first 16 hex>` of that key). The
@@ -21,7 +21,7 @@ from __future__ import annotations
 import json
 from typing import Any
 
-from wallet.keys import Keypair, sign_message, verify_message
+from haruhi_wallet.keys import Keypair, sign_message, verify_message
 
 RESULT_DOMAIN = "haruhi-result-v1"
 VOTE_DOMAIN = "haruhi-vote-v1"
@@ -34,13 +34,14 @@ def _msg(domain: str, body: dict[str, Any]) -> bytes:
     return (domain + "|" + json.dumps(body, sort_keys=True, separators=(",", ":"))).encode()
 
 
-def result_message(*, job_id: str, job_commitment: str, model_id: str, output_hash: str,
+def result_message(*, job_id: str, job_commitment: str, job_kind: str, model_id: str, output_hash: str,
                    tokens_generated: int, payout_address: str, trace_root: str = "",
                    trace_len: int = 0) -> bytes:
     """`trace_root` / `trace_len` commit the miner to its logit trace
-    (proto/trace.py) before anyone picks a position to check."""
+    (proto/trace.py) before anyone picks a position to check. `job_kind` is
+    the kind the job committed to (docs/JOB-KINDS.md)."""
     return _msg(RESULT_DOMAIN, {
-        "job_id": job_id, "job_commitment": job_commitment, "model_id": model_id,
+        "job_id": job_id, "job_commitment": job_commitment, "job_kind": job_kind, "model_id": model_id,
         "output_hash": output_hash, "tokens_generated": int(tokens_generated),
         "payout_address": payout_address, "trace_root": trace_root, "trace_len": int(trace_len),
     })
@@ -153,6 +154,6 @@ def miner_id_of(public_key_hex: str) -> str:
 
 
 def validator_address(public_key_hex: str) -> str:
-    from wallet.address import pubkey_to_address
+    from haruhi_wallet.address import pubkey_to_address
 
     return pubkey_to_address(public_key_hex)

@@ -43,8 +43,8 @@ from typing import Any, Callable
 
 import httpx
 
-from wallet import private_file
-from wallet.keys import Keypair
+from haruhi_wallet import private_file
+from haruhi_wallet.keys import Keypair
 from wallet.selfpay import AUTO_MODELS, GatewayError, SelfPayRefused, pay_and_run
 from wallet.terms import terms_from_error
 

@@ -134,8 +134,8 @@ def open_payout_key(address: str, *, path: Path, passphrase: str | None = None,
                     content: dict | None = None) -> Any:
     """The Keypair for `address` from a wallet file (or its uploaded `content`).
     Raises AskError with a sentence for the page; status 401 means "needs its passphrase"."""
-    from wallet import keyfile
-    from wallet.store import WalletError, WalletStore
+    from haruhi_wallet import keyfile
+    from haruhi_wallet.store import WalletError, WalletStore
 
     name = path.name
     try:
@@ -195,8 +195,8 @@ def coins_text(atoms: int) -> str:
 
 def check_destination(to: str, own: str) -> str:
     """The address to send to, or AskError with a sentence for the page."""
-    from wallet.address import hrp, is_valid_address
-    from wallet.bech32 import decode_segwit_style
+    from haruhi_wallet.address import hrp, is_valid_address
+    from haruhi_wallet.bech32 import decode_segwit_style
 
     to = to.strip()
     if not to:
@@ -257,7 +257,7 @@ def browse(directory: str | None, data_dir: Path) -> dict[str, Any]:
 def _save_copy(dest: Path, content: dict) -> None:
     """Keep a browser-picked wallet file in DATA_DIR, owner-only. An encrypted
     file is saved as it came, still encrypted; mainnet refuses a plaintext one."""
-    from wallet import keyfile, network, private_file
+    from haruhi_wallet import keyfile, network, private_file
 
     if not keyfile.is_sealed(content) and network.current().name == "mainnet":
         raise AskError("Not remembered: mainnet keys are only kept encrypted. Encrypt the wallet file "
@@ -760,7 +760,7 @@ class AskService:
                 "available": max(0, balance - pending)}
 
     def _send_fields(self, body: Any) -> tuple[str, str]:
-        from wallet.tx import _check_memo
+        from haruhi_wallet.tx import _check_memo
 
         if not isinstance(body, dict):
             raise AskError("expected a JSON object")
@@ -805,7 +805,7 @@ class AskService:
 
     def send(self, body: Any) -> dict[str, Any]:
         """Sign and broadcast the reviewed transfer: exactly `atoms` and `fee_atoms` to `to`."""
-        from wallet.tx import build_signed_transfer
+        from haruhi_wallet.tx import build_signed_transfer
 
         to, memo = self._send_fields(body)
         try:

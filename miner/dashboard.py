@@ -396,7 +396,7 @@ class MinerState:
     def _store(self):
         if not self.wallet_path or not self.wallet_path.is_file():
             return None
-        from wallet.store import WalletStore
+        from haruhi_wallet.store import WalletStore
 
         return WalletStore(self.wallet_path)
 
