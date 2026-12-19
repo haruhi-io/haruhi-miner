@@ -12,6 +12,9 @@ First run:
   3. uses MINER_ADDRESS for payouts, or creates a wallet in
      DATA_DIR/wallet.json and prints its address - back that file up
 Then it loads the model and pulls jobs from the gateway.
+
+Stopped from the dashboard, it starts without the model and takes no jobs
+until Start is pressed there (miner/dashboard.py, "Stop mining").
 """
 
 from __future__ import annotations
@@ -112,7 +115,16 @@ def main(argv: list[str] | None = None) -> int:
     saved = dashboard.apply_settings(data_dir)  # threads/slots/RAM chosen on the dashboard
     if saved:
         print(f"[miner] dashboard settings: {saved}")
-    model_path = Path(args.model_path) if args.model_path else ensure_model(args.model_id, Path(args.models_dir))
+    dashboard_on = os.getenv("DASHBOARD", "1").strip().lower() not in ("0", "false", "no", "off")
+    stopped = dashboard.stopped_requested(data_dir) and not args.prepare_only
+    if stopped and not dashboard_on:
+        print("[miner] it was stopped from the dashboard, but the dashboard is off: mining anyway")
+        dashboard.mark_stopped(data_dir, False)
+        stopped = False
+    if stopped:
+        model_path = None  # not loaded while stopped, nor downloaded
+    else:
+        model_path = Path(args.model_path) if args.model_path else ensure_model(args.model_id, Path(args.models_dir))
 
     from shard.transport import NodeIdentity
 
@@ -130,9 +142,9 @@ def main(argv: list[str] | None = None) -> int:
 
     worker = MinerWorker(
         miner_id=f"m-{identity.node_id[:16]}",
-        model_path=str(model_path),
+        model_path=str(model_path) if model_path else "",
         model_id=args.model_id,
-        require_gguf=True,
+        require_gguf=not stopped,
         payout_address=address,
         identity=identity,
     )
@@ -169,11 +181,26 @@ def main(argv: list[str] | None = None) -> int:
 
     # More than one gateway: no single operator controls this miner's work.
     gateways = [g.strip().rstrip("/") for g in args.gateway.split(",") if g.strip()]
+    chains = [c.strip() for c in os.getenv("CHAIN_URL", "").split(",") if c.strip()]
+    if stopped:
+        # Nothing to drain: no jobs in hand. Reveals for earlier jobs keep going.
+        if not _start_dashboard(dashboard, worker, dashboard.StoppedPull(worker.miner_id), gateways[0],
+                                address, data_dir, request_restart, stopped=True):
+            dashboard.mark_stopped(data_dir, False)
+            print("[miner] the dashboard can't start, so it couldn't be started again from there: mining")
+            dashboard.restart_process()
+        _start_reveals(worker, chains + [g + "/chain" for g in gateways], stop)
+        print("[miner] stopped from the dashboard: no model loaded, no jobs taken. "
+              "Press Start mining there to start again; Ctrl+C to quit")
+        stop.wait()
+        if restart.is_set():
+            print("[miner] restarting")
+            dashboard.restart_process()
+        return 0
     pulls = [PullClient(worker, g, identity) for g in gateways]
     pull = pulls[0]
     _start_dashboard(dashboard, worker, pull, gateways[0], address, data_dir, request_restart)
     _start_validator(address, data_dir, gateways, stop, worker)
-    chains = [c.strip() for c in os.getenv("CHAIN_URL", "").split(",") if c.strip()]
     _start_reveals(worker, chains + [g + "/chain" for g in gateways], stop)
     print(f"[miner] serving {args.model_id} with {worker.parallel} slots on {len(gateways)} gateway(s); "
           "Ctrl+C to stop")
@@ -238,9 +265,9 @@ def _local_wallet_for(address: str, wallet: Path) -> Path | None:
 
 
 def _start_dashboard(dashboard, worker, pull, gateway: str, address: str, data_dir: Path,
-                     restart) -> None:
+                     restart, stopped: bool = False) -> bool:
     if os.getenv("DASHBOARD", "1").strip().lower() in ("0", "false", "no", "off"):
-        return
+        return False
     from miner.capacity import _machine_ram_gb
 
     host = os.getenv("DASHBOARD_HOST", "127.0.0.1")
@@ -256,6 +283,7 @@ def _start_dashboard(dashboard, worker, pull, gateway: str, address: str, data_d
         machine_ram_gb=_machine_ram_gb(),
         frontier_url=os.getenv("FRONTIER_TRACKER_URL", ""),
         frontier_link=os.getenv("FRONTIER_TRACKER_LINK", ""),
+        stopped=stopped,
     )
     from miner import ask
 
@@ -265,9 +293,10 @@ def _start_dashboard(dashboard, worker, pull, gateway: str, address: str, data_d
         dashboard.start(state, host, port, restart=restart)
     except OSError as exc:  # port taken: mining matters more than the page
         print(f"[miner] dashboard off: can't listen on {host}:{port} ({exc})")
-        return
+        return False
     shown = "127.0.0.1" if host in ("0.0.0.0", "::") else host
     print(f"[miner] dashboard: http://{shown}:{port}")
+    return True
 
 
 if __name__ == "__main__":

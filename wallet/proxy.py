@@ -43,6 +43,7 @@ from typing import Any, Callable
 
 import httpx
 
+from wallet import private_file
 from wallet.keys import Keypair
 from wallet.selfpay import AUTO_MODELS, GatewayError, SelfPayRefused, pay_and_run
 from wallet.terms import terms_from_error
@@ -86,7 +87,7 @@ def load_token(path: Path) -> str:
         if tok:
             return tok
     tok = "hrh-local-" + secrets.token_urlsafe(24)
-    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    fd = private_file.create(path)
     with os.fdopen(fd, "w", encoding="utf-8") as f:
         f.write(tok + "\n")
     return tok

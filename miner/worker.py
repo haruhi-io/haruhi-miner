@@ -453,6 +453,12 @@ class MinerWorker:
             job_id=job_id, trace_root=trace.root(), positions=positions, reveal_hash=reveal_hash(out)))
         return out
 
+    def checks_pending(self) -> int:
+        """Earlier jobs still inside their spot-check window: shutting the
+        miner down before this is 0 risks a missed reveal."""
+        with self._trace_lock:
+            return sum(1 for r in self._traces.values() if not r["settled"])
+
     def post_due_reveals(self, chain_url: str | list[str], http: Any = None) -> int:
         """Ask the chain which of this miner's recent jobs it selected for a
         spot check, and post those reveals (chain/committee.py). A selected

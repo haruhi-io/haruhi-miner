@@ -4,14 +4,32 @@ from __future__ import annotations
 
 import json
 import os
+import re
+import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
 from unittest import mock
 
 from shard.transport import NodeIdentity
-from wallet import keyfile
+from wallet import keyfile, private_file
 from wallet.store import WalletStore
+
+
+def assert_owner_only(test: unittest.TestCase, path: Path) -> None:
+    """Only the owner can read path: mode 0600, or on Windows an access list of just this user and SYSTEM."""
+    if sys.platform != "win32":
+        test.assertEqual(oct(path.stat().st_mode & 0o777), "0o600")
+        return
+    sddl = subprocess.run(
+        ["powershell", "-NoProfile", "-Command", f"(Get-Acl -LiteralPath '{path}').Sddl"],
+        capture_output=True, text=True, check=True).stdout.strip()
+    sid = private_file.current_user_sid()
+    flags, aces = re.fullmatch(r".*D:([A-Z]*)((?:\([^)]*\))*)", sddl).groups()
+    test.assertIn("P", flags, sddl)  # protected: nothing inherited from the folder
+    test.assertEqual(sorted(re.findall(r"\(([^)]*)\)", aces)), sorted([f"A;;FA;;;{sid}", "A;;FA;;;SY"]), sddl)
+
 
 FAST = mock.patch.object(keyfile, "SCRYPT_N", 2**14)  # tests only: the minimum the reader accepts
 
@@ -45,11 +63,21 @@ class KeyfileTests(unittest.TestCase):
         self.assertNotIn(acct.private_key_hex, text)
         self.assertNotIn(store.mnemonic.split()[0] + " ", text)
         self.assertTrue(keyfile.is_sealed(json.loads(text)))
-        self.assertEqual(oct(w.stat().st_mode & 0o777), "0o600")
+        assert_owner_only(self, w)
         with self._with_pass():
             again = WalletStore(w, prompt=False)
         self.assertEqual(again.keypair("miner").private_key_hex, acct.private_key_hex)
         self.assertEqual(again.mnemonic, store.mnemonic)
+
+    def test_private_file_locks_down_an_existing_readable_file(self) -> None:
+        f = self.dir / "token"
+        f.write_text("old")
+        if sys.platform != "win32":
+            os.chmod(f, 0o644)
+        with os.fdopen(private_file.create(f), "w") as fh:
+            fh.write("secret")
+        self.assertEqual(f.read_text(), "secret")
+        assert_owner_only(self, f)
 
     def test_sealed_wallet_needs_the_passphrase(self) -> None:
         w = self.dir / "w.json"

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import http.client
 import json
+import os
 import tempfile
 import threading
 import time
@@ -203,6 +204,41 @@ class ServerTests(unittest.TestCase):
     def test_restart(self) -> None:
         self.assertEqual(self.req("POST", "/api/restart", {})[0], 200)
         self.assertTrue(self.restarted.wait(3))
+
+    def test_stop_then_start(self) -> None:
+        self.addCleanup(os.environ.pop, dashboard.STOPPED_ENV, None)
+        self.assertFalse(json.loads(self.req("GET", "/api/status")[1])["stopped"])
+        self.assertEqual(self.req("POST", "/api/start", {})[0], 409)  # already mining
+        self.assertEqual(self.req("POST", "/api/stop", {})[0], 200)
+        self.assertTrue(self.restarted.wait(3))  # drains, then restarts stopped
+        self.assertTrue((self.dir / dashboard.STOPPED_FILE).is_file())
+        self.assertEqual(os.environ.get(dashboard.STOPPED_ENV), "1")
+        # The restarted process: stopped, page up, and Start clears the stop.
+        self.restarted.clear()
+        self.state.stopped = True
+        self.worker.checks_pending = lambda: 2
+        s = json.loads(self.req("GET", "/api/status")[1])
+        self.assertTrue(s["stopped"])
+        self.assertEqual(s["checks_pending"], 2)
+        self.assertEqual(self.req("POST", "/api/stop", {})[0], 409)
+        self.assertEqual(self.req("POST", "/api/start", {})[0], 200)
+        self.assertTrue(self.restarted.wait(3))
+        self.assertFalse((self.dir / dashboard.STOPPED_FILE).exists())
+        self.assertNotIn(dashboard.STOPPED_ENV, os.environ)
+
+    def test_stop_needs_own_origin(self) -> None:
+        evil = {"Origin": "https://evil.example"}
+        self.assertEqual(self.req("POST", "/api/stop", {}, headers=evil)[0], 403)
+        self.assertFalse((self.dir / dashboard.STOPPED_FILE).exists())
+
+    def test_stop_survives_restarts_but_not_a_start_by_hand(self) -> None:
+        self.assertFalse(dashboard.stopped_requested(self.dir, {}, interactive=False))
+        self.assertTrue(dashboard.stopped_requested(self.dir, {dashboard.STOPPED_ENV: "1"}, interactive=True))
+        (self.dir / dashboard.STOPPED_FILE).write_text("x")
+        self.assertTrue(dashboard.stopped_requested(self.dir, {}, interactive=False))  # Docker, reboot
+        self.assertTrue((self.dir / dashboard.STOPPED_FILE).exists())
+        self.assertFalse(dashboard.stopped_requested(self.dir, {}, interactive=True))  # typed in a terminal
+        self.assertFalse((self.dir / dashboard.STOPPED_FILE).exists())
 
 
 if __name__ == "__main__":

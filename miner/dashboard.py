@@ -6,6 +6,13 @@ seed phrase for backup, and lets you change threads, batch slots and the RAM
 offered to the market. Settings are saved to DATA_DIR/settings.json and
 applied on restart (the page has a restart button).
 
+Stop mining: the miner finishes the jobs in hand and starts again stopped:
+no model loaded, no jobs taken, the page still up with a Start button, and
+spot-check reveals for earlier jobs still posted (a missed reveal costs the
+job's pay and part of the deposit). The stop is kept in DATA_DIR/stopped, so
+a Docker restart or a reboot doesn't quietly start mining again; starting
+the miner by hand from a terminal clears it.
+
 Standard library only. Becomes the UI of the desktop miner (ROADMAP 1.10).
 
 Safety: it binds to 127.0.0.1 by default (the Docker image binds 0.0.0.0
@@ -35,6 +42,8 @@ from typing import Any, Callable
 import httpx
 
 SETTINGS_FILE = "settings.json"
+STOPPED_FILE = "stopped"  # present: mining was stopped from the page
+STOPPED_ENV = "MINER_STOPPED"  # set across the restart that a stop does
 # settings.json key -> environment variable the worker and capacity code read.
 SETTINGS_ENV = {"n_threads": "N_THREADS", "n_parallel": "N_PARALLEL", "ram_gb": "MINER_RAM_GB"}
 LOCAL_HOSTS = {"127.0.0.1", "localhost", "[::1]", "::1"}
@@ -96,9 +105,50 @@ def save_settings(data_dir: Path, changes: dict[str, Any]) -> dict[str, Any]:
     return merged
 
 
+# ------------------------------------------------------------------ stop / start
+
+def stopped_requested(data_dir: Path, environ: dict[str, str] | None = None,
+                      interactive: bool | None = None) -> bool:
+    """Whether to start stopped. A stop from the page sets STOPPED_ENV for the
+    restart it does, and leaves DATA_DIR/stopped for later starts. Someone
+    typing the command in a terminal wants it to mine, so that clears the file."""
+    env = os.environ if environ is None else environ
+    if env.get(STOPPED_ENV) == "1":
+        return True
+    if not (data_dir / STOPPED_FILE).is_file():
+        return False
+    if sys.stdin.isatty() if interactive is None else interactive:
+        mark_stopped(data_dir, False)
+        print("[miner] it was stopped from the dashboard; mining again because you started it by hand")
+        return False
+    return True
+
+
+def mark_stopped(data_dir: Path, stopped: bool) -> None:
+    """Record a stop or start from the page, for this restart and later ones."""
+    f = data_dir / STOPPED_FILE
+    if stopped:
+        f.write_text(time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()) + "\n", "utf-8")
+        os.environ[STOPPED_ENV] = "1"
+    else:
+        f.unlink(missing_ok=True)
+        os.environ.pop(STOPPED_ENV, None)
+
+
+class StoppedPull:
+    """Stands in for the pull client while mining is stopped: no gateway, no jobs."""
+
+    def __init__(self, miner_id: str) -> None:
+        self.miner_id = miner_id
+        self.jobs_done = self.jobs_failed = 0
+        self.last_ok_at = self.last_job_at = self.last_error = None
+
+
 def restart_process() -> None:
     """Start this miner again with the same arguments (applies new settings)."""
     args = [sys.executable, *sys.orig_argv[1:]] if hasattr(sys, "orig_argv") else [sys.executable, *sys.argv]
+    for stream in (sys.stdout, sys.stderr):  # exec drops unflushed output (logs to a file or Docker)
+        stream.flush()
     if os.name == "nt":
         # os.execv mangles arguments with spaces on Windows; start a fresh one instead.
         subprocess.Popen(args)
@@ -140,7 +190,7 @@ class MinerState:
     def __init__(self, *, worker: Any, pull: Any, gateway: str, chain_url: str,
                  payout_address: str, data_dir: Path, wallet_path: Path | None,
                  machine_ram_gb: float | None, http: Any = None,
-                 frontier_url: str = "", frontier_link: str = "") -> None:
+                 frontier_url: str = "", frontier_link: str = "", stopped: bool = False) -> None:
         # Frontier card: only on the founder's box, where FRONTIER_TRACKER_URL
         # points at scripts/frontier_tracker.py. Outside miners never see it.
         self.frontier_url = frontier_url.rstrip("/")
@@ -149,6 +199,7 @@ class MinerState:
         self._frontier_at = 0.0
         self.worker = worker
         self.pull = pull
+        self.stopped = stopped  # started stopped from the page: no model, no jobs
         self.gateway = gateway
         self.chain_url = chain_url.rstrip("/")
         self.payout_address = payout_address
@@ -210,6 +261,8 @@ class MinerState:
         }
         saved = load_settings(self.data_dir)
         return {
+            "stopped": self.stopped,
+            "checks_pending": w.checks_pending() if hasattr(w, "checks_pending") else None,
             "miner_id": p.miner_id or getattr(w, "miner_id", None),
             "gateway": self.gateway,
             "connected": connected,
@@ -228,7 +281,7 @@ class MinerState:
             "wallet_path": str(self.wallet_path) if self.wallet_path else None,
             "running": running,
             "saved": saved,
-            "restart_needed": any(running.get(k) != v for k, v in saved.items()),
+            "restart_needed": not self.stopped and any(running.get(k) != v for k, v in saved.items()),
             "limits": {"cpu_count": self.cpu_count, "machine_ram_gb": self.machine_ram_gb},
             "frontier": self.frontier(),
         }
@@ -350,8 +403,12 @@ def make_handler(state: MinerState, restart: Callable[[], None]) -> type[BaseHTT
                 return self._json(200, {"seed": phrase})
             if self.path.startswith("/api/ask/"):
                 return self._ask_post(self.path[len("/api/ask/"):], body)
-            if self.path == "/api/restart":
-                self._json(200, {"restarting": True})
+            if self.path in ("/api/restart", "/api/stop", "/api/start"):
+                want_stop = {"/api/restart": state.stopped, "/api/stop": True, "/api/start": False}[self.path]
+                if self.path != "/api/restart" and want_stop == state.stopped:
+                    return self._json(409, {"error": "already stopped" if want_stop else "already mining"})
+                mark_stopped(state.data_dir, want_stop)
+                self._json(200, {"restarting": True, "stopped": want_stop})
                 threading.Timer(0.5, restart).start()
                 return None
             self._json(404, {"error": "not found"})
@@ -466,11 +523,11 @@ summary{cursor:pointer;color:var(--mute);margin-top:14px}
   <label for="threads">CPU threads <b id="vthreads"></b></label><input type="range" id="threads" min="1">
   <label for="slots">Batch slots (jobs at once) <b id="vslots"></b></label><input type="range" id="slots" min="1" max="16">
   <label for="ram">RAM offered to the network <b id="vram"></b></label><input type="range" id="ram" min="1" step="1">
-  <button class="primary" id="save">Save</button><button id="restart">Restart miner</button>
+  <button class="primary" id="save">Save</button><button id="restart">Restart miner</button><button id="stopstart">Stop mining</button>
   <p class="note" id="setnote">Changes apply when the miner restarts.</p></section>
 </div></main>
 <script>
-const $=id=>document.getElementById(id);let loaded=false;
+const $=id=>document.getElementById(id);let loaded=false,stopped=false;
 const ago=s=>s==null?"never":s<60?s+" s ago":s<3600?Math.round(s/60)+" min ago":Math.round(s/3600)+" h ago";
 const dur=s=>s<3600?Math.round(s/60)+" min":s<86400?(s/3600).toFixed(1)+" h":(s/86400).toFixed(1)+" days";
 async function post(path,body){const r=await fetch(path,{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(body||{})});const j=await r.json();if(!r.ok)throw new Error(j.error||r.status);return j}
@@ -492,12 +549,13 @@ function bind(id,out,fmt){$(id).oninput=()=>$(out).textContent=fmt($(id).value)}
 bind("threads","vthreads",v=>v);bind("slots","vslots",v=>v);bind("ram","vram",v=>v+" GB");
 async function refresh(){let s;try{s=await (await fetch("/api/status")).json()}catch(e){$("sub").textContent="miner not reachable";return}
  $("sub").textContent=(s.model_id||"")+" · "+(s.miner_id||"");
- $("state").innerHTML='<span class="dot'+(s.connected?' ok':'')+'"></span>'+(s.connected?"Mining":"Not connected");
+ stopped=s.stopped;$("stopstart").textContent=stopped?"Start mining":"Stop mining";$("stopstart").className=stopped?"primary":"";
+ $("state").innerHTML='<span class="dot'+(s.connected?' ok':'')+'"></span>'+(stopped?"Stopped":s.connected?"Mining":"Not connected");
  $("gateway").textContent=s.gateway;$("miner").textContent=s.miner_id||"–";$("uptime").textContent=dur(s.uptime_s);
- $("err").textContent=s.connected?"":(s.last_error||"waiting for the gateway…");
+ $("err").textContent=stopped?"Stopped from this page: no model loaded, no jobs taken. "+(s.checks_pending?s.checks_pending+" earlier job(s) can still be spot-checked: keep the miner running until this reaches 0, or a missed check costs that job's pay.":"No earlier jobs are waiting on a spot check: you can shut the miner down."):s.connected?"":(s.last_error||"waiting for the gateway…");
  const b=s.balance||{};$("coins").textContent=b.coins!=null?b.coins.toLocaleString(undefined,{maximumFractionDigits:4})+" HRH":"–";
  $("balerr").textContent=b.error||"";$("done").textContent=s.jobs_done;$("failed").textContent=s.jobs_failed;$("lastjob").textContent=ago(s.last_job_age_s);
- $("model").textContent=s.model_id;$("backend").textContent=s.backend;
+ $("model").textContent=s.model_id;$("backend").textContent=stopped?"not loaded (stopped)":s.backend;
  $("rthreads").textContent=s.running.n_threads;$("rslots").textContent=s.running.n_parallel;$("rram").textContent=s.running.ram_gb?s.running.ram_gb+" GB":"–";
  $("addr").textContent=s.payout_address;$("xbox").hidden=!s.explorer_url;if(s.explorer_url)$("xlink").href=s.explorer_url;$("wpath").textContent=s.wallet_path||"external address (MINER_ADDRESS)";
  $("seedbox").style.display=s.has_seed?"":"none";
@@ -509,6 +567,10 @@ async function refresh(){let s;try{s=await (await fetch("/api/status")).json()}c
   ["threads","slots","ram"].forEach(id=>$(id).oninput())}}
 $("save").onclick=async()=>{try{await post("/api/settings",{n_threads:+$("threads").value,n_parallel:+$("slots").value,ram_gb:+$("ram").value});$("setnote").textContent="Saved. Restart the miner to apply."}catch(e){$("setnote").textContent="Not saved: "+e.message}};
 $("restart").onclick=async()=>{$("setnote").textContent="Restarting… the miner finishes the jobs in hand, then reloads the model. This can take a minute.";try{await post("/api/restart")}catch(e){}};
+$("stopstart").onclick=async()=>{
+ if(!stopped&&!confirm("Stop mining? The miner finishes the jobs in hand, then unloads the model. This page stays open so you can start it again."))return;
+ $("setnote").textContent=stopped?"Starting… the miner loads the model again. This can take a minute.":"Stopping… the miner finishes the jobs in hand, then unloads the model.";
+ try{await post(stopped?"/api/start":"/api/stop")}catch(e){$("setnote").textContent=e.message}};
 $("showseed").onclick=async()=>{const box=$("seed");if(box.style.display==="block"){box.style.display="none";$("showseed").textContent="Show seed phrase";return}
  try{const j=await post("/api/seed");$("seedtext").textContent=j.seed;box.style.display="block";$("showseed").textContent="Hide seed phrase"}catch(e){$("seedtext").textContent=e.message;box.style.display="block"}};
 const MODEL_NAMES={"pouw-cpu-8b":"Qwen3-8B","gpt-oss-120b":"gpt-oss-120b (large)","tinyllama-1.1b-q4":"TinyLlama 1.1B (tiny)"};

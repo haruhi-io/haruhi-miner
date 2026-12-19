@@ -33,7 +33,7 @@ from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from cryptography.hazmat.primitives.kdf.scrypt import Scrypt
 
-from wallet import network
+from wallet import network, private_file
 
 ENV_FILE = "HARUHI_PASSPHRASE_FILE"
 FORMAT = 1
@@ -152,13 +152,14 @@ def read_json(path: Path, *, prompt: bool = True) -> tuple[dict, Sealer | None]:
 def write_json(path: Path, content: dict, sealer: Sealer | None) -> None:
     """Write a key file: sealed when there is a sealer, else plaintext (testnet only).
 
-    Written to a temporary file first and renamed, with owner-only permissions."""
+    Written to a temporary file first and renamed, with owner-only permissions
+    (an explicit access list on Windows, which ignores the mode)."""
     if sealer is None and network.current().name == "mainnet":
         raise KeyfileError(f"mainnet keys must be encrypted: set {ENV_FILE} or run in a terminal")
     body = sealer.seal(content) if sealer else content
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_name(path.name + ".tmp")
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    fd = private_file.create(tmp)
     with os.fdopen(fd, "w", encoding="utf-8") as fh:
         fh.write(json.dumps(body, indent=2) + "\n")
     os.replace(tmp, path)

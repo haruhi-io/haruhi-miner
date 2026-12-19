@@ -1,6 +1,6 @@
 # Haruhi miner
 
-Mine [Haruhi](https://haruhi.io) by answering AI requests with your computer's CPU and RAM. Each block's work is real inference (proof of useful work), not empty hashing. You don't need a graphics card, and you don't need to open any ports on your router.
+Mine [Haruhi](https://haruhi.io) by answering AI requests with your computer's CPU and RAM. Each block's work is real inference. You don't need a graphics card, and you don't need to open any ports on your router.
 
 **Testnet only for now. Testnet coins are worthless,** and the network may be reset.
 
@@ -64,6 +64,8 @@ with the amount you want to offer, run `wsl --shutdown` in PowerShell, then star
 ## Your dashboard
 
 Open **http://127.0.0.1:8765** in a browser on the same computer. It shows whether you're connected, your model, jobs done, coins earned and your payout address. It can also show your wallet's seed phrase for backup, and has sliders for CPU threads, batch slots and the RAM you offer. Settings are saved in the volume and apply when you press **Restart miner**.
+
+**Stop mining** finishes the jobs in hand, then unloads the model and takes no more jobs. The dashboard stays open, with a **Start mining** button to start again. The stop holds through a container restart or a reboot. Starting the miner yourself from a terminal also starts mining again. While stopped, the miner still answers spot checks on jobs it already did, because a missed check costs that job's pay. The dashboard shows how many jobs can still be checked. Wait until that reaches 0 before you shut the computer down or remove the container. That takes at least half an hour after the last job.
 
 The `-p 127.0.0.1:…` part keeps the dashboard private to your computer. Don't change it to `-p 8765:8765`: that would let other machines on your network open it, and the page can show your seed phrase.
 
@@ -256,6 +258,6 @@ Ask on the [Haruhi Discord](https://discord.gg/3xyjzrzSRB). It's also where test
 
 ## About this repository
 
-This is the miner's code, published so you can read what you run. It is copied from the Haruhi node repository by a sync script, so please open issues here rather than pull requests against the copied folders.
+This is the miner's code, published so you can read what you run. A sync script copies it from the Haruhi node repository. Please open issues here. Pull requests against the copied folders will be overwritten on the next sync.
 
 License: Apache 2.0.
