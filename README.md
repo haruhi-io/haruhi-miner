@@ -262,6 +262,28 @@ python -m miner.launch --gateway https://gateway.haruhi.io
 
 Keys and the wallet go to `data/miner/`, and the model goes to `models/`. The dashboard is at http://127.0.0.1:8765/.
 
+### Without Docker on Windows
+
+The prebuilt Windows `llama-cpp-python` from the index above uses AVX-512 instructions. On a CPU without AVX-512, which includes AMD Ryzen before the 7000 series and most Intel desktop and laptop chips, the miner stops while loading the model with `failed to load GGUF: [WinError -1073741795] Windows Error 0xc000001d`. Build `llama-cpp-python` on your own machine instead:
+
+1. Install [Build Tools for Visual Studio](https://visualstudio.microsoft.com/visual-cpp-build-tools/) with the **Desktop development with C++** workload, and [CMake](https://cmake.org/download/).
+2. Turn on long file paths. Some files in the `llama-cpp-python` source have paths longer than Windows allows by default, and without this step the install fails with `No such file or directory` and a hint about long paths. In PowerShell run as administrator:
+
+   ```powershell
+   New-ItemProperty -Path "HKLM:\SYSTEM\CurrentControlSet\Control\FileSystem" -Name LongPathsEnabled -Value 1 -PropertyType DWORD -Force
+   ```
+
+3. Open **x64 Native Tools Command Prompt for VS** from the Start menu, go to this folder, and run:
+
+   ```bat
+   pip install -r requirements.txt
+   set "CMAKE_ARGS=-DGGML_NATIVE=OFF -DGGML_AVX=ON -DGGML_AVX2=ON -DGGML_FMA=ON -DGGML_F16C=ON -DGGML_AVX512=OFF"
+   pip install --no-binary llama-cpp-python --no-cache-dir llama-cpp-python
+   python -m miner.launch --gateway https://gateway.haruhi.io
+   ```
+
+   The build takes several minutes. These flags suit any CPU with AVX2 (Intel Haswell or newer, any AMD Ryzen). To check yours, look up its model name, shown under **Settings > System > About**.
+
 ## How it works
 
 Your miner connects out to the gateway and asks for work, so nothing needs to reach your computer. Each request is signed with your miner key. When a job comes, it runs on your CPU (the model runs in [llama.cpp](https://github.com/ggml-org/llama.cpp); this program fetches jobs, signs results and holds your wallet). Validators check the answer, and the work goes into the next block. Each block's reward (one per minute at most) is split among the miners who did its work, by tokens produced.
