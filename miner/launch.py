@@ -112,9 +112,14 @@ def main(argv: list[str] | None = None) -> int:
     data_dir.mkdir(parents=True, exist_ok=True)
     from miner import dashboard
 
-    saved = dashboard.apply_settings(data_dir)  # threads/slots/RAM chosen on the dashboard
+    saved = dashboard.apply_settings(data_dir)  # model/threads/slots/RAM chosen on the dashboard
     if saved:
         print(f"[miner] dashboard settings: {saved}")
+    usual_model, picked, model_note = args.model_id, saved.get("model_id"), ""
+    if picked and args.model_path:
+        print(f"[miner] MODEL_PATH is set: serving that file, not {picked!r} picked on the dashboard")
+    elif picked:
+        args.model_id = picked
     dashboard_on = os.getenv("DASHBOARD", "1").strip().lower() not in ("0", "false", "no", "off")
     stopped = dashboard.stopped_requested(data_dir) and not args.prepare_only
     if stopped and not dashboard_on:
@@ -124,7 +129,7 @@ def main(argv: list[str] | None = None) -> int:
     if stopped:
         model_path = None  # not loaded while stopped, nor downloaded
     else:
-        model_path = Path(args.model_path) if args.model_path else ensure_model(args.model_id, Path(args.models_dir))
+        model_path, model_note = _load_model(args, usual_model, dashboard, data_dir)
 
     from shard.transport import NodeIdentity
 
@@ -185,7 +190,8 @@ def main(argv: list[str] | None = None) -> int:
     if stopped:
         # Nothing to drain: no jobs in hand. Reveals for earlier jobs keep going.
         if not _start_dashboard(dashboard, worker, dashboard.StoppedPull(worker.miner_id), gateways[0],
-                                address, data_dir, request_restart, stopped=True):
+                                address, data_dir, request_restart, stopped=True,
+                                model_locked=bool(args.model_path)):
             dashboard.mark_stopped(data_dir, False)
             print("[miner] the dashboard can't start, so it couldn't be started again from there: mining")
             dashboard.restart_process()
@@ -199,7 +205,8 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     pulls = [PullClient(worker, g, identity) for g in gateways]
     pull = pulls[0]
-    _start_dashboard(dashboard, worker, pull, gateways[0], address, data_dir, request_restart)
+    _start_dashboard(dashboard, worker, pull, gateways[0], address, data_dir, request_restart,
+                     model_locked=bool(args.model_path), model_note=model_note)
     _start_validator(address, data_dir, gateways, stop, worker)
     _start_reveals(worker, chains + [g + "/chain" for g in gateways], stop)
     print(f"[miner] serving {args.model_id} with {worker.parallel} slots on {len(gateways)} gateway(s); "
@@ -264,8 +271,31 @@ def _local_wallet_for(address: str, wallet: Path) -> Path | None:
         return None
 
 
+def _load_model(args, usual_model: str, dashboard, data_dir: Path) -> tuple[Path, str]:
+    """The GGUF to serve, and a note for the dashboard if a pick was dropped.
+
+    A model picked on the dashboard that won't download or verify (no disk
+    space, network, hash) is forgotten and the usual model (MODEL_ID) loads
+    instead: the miner must still start, or the page to undo it never comes up.
+    """
+    if args.model_path:
+        return Path(args.model_path), ""
+    models_dir = Path(args.models_dir)
+    if args.model_id == usual_model:
+        return ensure_model(args.model_id, models_dir), ""  # nothing to fall back to
+    try:
+        return ensure_model(args.model_id, models_dir), ""
+    except (SystemExit, Exception) as exc:  # noqa: BLE001
+        note = f"Couldn't load {args.model_id} ({exc}); went back to {usual_model}."
+        print(f"[miner] {note}")
+        dashboard.forget_setting(data_dir, "model_id")
+        args.model_id = usual_model
+        return ensure_model(usual_model, models_dir), note
+
+
 def _start_dashboard(dashboard, worker, pull, gateway: str, address: str, data_dir: Path,
-                     restart, stopped: bool = False) -> bool:
+                     restart, stopped: bool = False, model_locked: bool = False,
+                     model_note: str = "") -> bool:
     if os.getenv("DASHBOARD", "1").strip().lower() in ("0", "false", "no", "off"):
         return False
     from miner.capacity import _machine_ram_gb
@@ -284,6 +314,8 @@ def _start_dashboard(dashboard, worker, pull, gateway: str, address: str, data_d
         frontier_url=os.getenv("FRONTIER_TRACKER_URL", ""),
         frontier_link=os.getenv("FRONTIER_TRACKER_LINK", ""),
         stopped=stopped,
+        model_locked=model_locked,
+        model_note=model_note,
     )
     from miner import ask
 

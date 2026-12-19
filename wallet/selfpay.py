@@ -39,6 +39,7 @@ import httpx
 
 from proto.schemas import ChatMessage, InferenceJob, JobResult, prompt_from_messages
 from proto.signing import miner_id_of, result_message, validator_address, verify, vote_message
+from proto.units import hrh
 from wallet.address import is_valid_address
 from wallet.keys import Keypair
 from wallet.tx import TransferTx, build_signed_transfer
@@ -123,7 +124,7 @@ def check_request(
     if atoms <= 0 or fee < 0:
         refuse("amounts are not positive")
     if atoms + fee > max_atoms:
-        refuse(f"it costs {atoms + fee} atoms; your limit is {max_atoms}")
+        refuse(f"it costs {hrh(atoms + fee)}; your limit is {hrh(max_atoms)}")
     return pay
 
 

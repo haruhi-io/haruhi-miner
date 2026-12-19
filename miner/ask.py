@@ -38,7 +38,8 @@ from typing import Any, Callable
 
 import httpx
 
-ATOMS_PER_COIN = 100_000_000
+from proto.units import ATOMS_PER_COIN, hrh
+
 LIMITS_FILE = "ask.json"
 SPEND_FILE = "ask_spend.jsonl"
 DEFAULT_LIMITS = {"max_per_question": 100.0, "max_per_day": 500.0}
@@ -269,6 +270,28 @@ class AskService:
         out["terms"] = self.terms_status()
         return out
 
+    def _balance_atoms(self) -> int | None:
+        """This wallet's balance on chain; None if the chain can't be read."""
+        try:
+            with self._client(10.0) as c:
+                r = c.get(f"{self.chain_url}/wallet/balance/{self.address}")
+                r.raise_for_status()
+                return int(r.json().get("atoms") or 0)
+        except Exception:  # noqa: BLE001 - only adds a line to a message
+            return None
+
+    def _money_note(self, over_limit: bool) -> str:
+        """What the wallet holds and, when a limit refused the price, what the limits allow."""
+        bal = self._balance_atoms()
+        held = f"Your wallet holds {hrh(bal)}." if bal is not None else ""
+        if not over_limit:
+            return held
+        limits = load_limits(self.data_dir)
+        per_q = int(limits["max_per_question"] * ATOMS_PER_COIN)
+        left = max(0, int(limits["max_per_day"] * ATOMS_PER_COIN) - self.spent_24h_atoms())
+        return (f"{held} Your limits: {hrh(per_q)} per question, {hrh(left)} left for today. "
+                "Raise them under Spending limits, or pick a shorter answer or a smaller model.").strip()
+
     def _cap_atoms(self) -> int:
         limits = load_limits(self.data_dir)
         left = int(limits["max_per_day"] * ATOMS_PER_COIN) - self.spent_24h_atoms()
@@ -331,9 +354,14 @@ class AskService:
                     self._terms = None
                 raise AskError("This gateway's terms changed; accept the new version (shown above) "
                                "to continue. Nothing was paid.", 428) from None
-            raise AskError(_gateway_message(exc, paying=False), 402 if exc.status == 402 else 502) from None
+            msg = _gateway_message(exc, paying=False)
+            if exc.status == 402:
+                body = exc.body if isinstance(exc.body, dict) else {}
+                detail = body.get("detail") if isinstance(body.get("detail"), dict) else {}
+                msg += " " + self._money_note(over_limit=detail.get("error") != "insufficient_funds")
+            raise AskError(msg, 402 if exc.status == 402 else 502) from None
         except SelfPayRefused as exc:
-            raise AskError(str(exc), 409) from None
+            raise AskError(f"{exc}. {self._money_note(over_limit=True)}", 409) from None
         except httpx.HTTPError as exc:
             raise AskError(f"gateway unreachable: {type(exc).__name__}", 502) from None
         total = int(pay["atoms"]) + int(pay["fee_atoms"])

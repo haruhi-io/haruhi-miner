@@ -47,6 +47,7 @@ class FakeNetwork:
         self.ran: list[dict] = []
         self.terms_version = ""             # set: the gateway requires its terms
         self.prepared_with: list[dict] = []
+        self.balance_atoms = 1234 * COIN + 5 * COIN // 10
 
     def __call__(self, timeout: float):
         return self
@@ -71,6 +72,8 @@ class FakeNetwork:
             ]})
         if url == f"{GW}/v1/capacity":
             return FakeResponse(200, {"offers": self.offers})
+        if url.startswith(f"{CHAIN}/wallet/balance/"):
+            return FakeResponse(200, {"atoms": self.balance_atoms})
         if url == f"{CHAIN}/health":
             return FakeResponse(200, {"height": 500})
         if url == f"{GW}/v1/terms":
@@ -192,6 +195,26 @@ class AskServiceTests(unittest.TestCase):
         with self.assertRaises(ask.AskError) as cm:
             self.quote()
         self.assertIn("limit", str(cm.exception))
+
+    def test_over_the_limit_reads_in_hrh_with_the_balance(self) -> None:
+        # As the gateway refuses a job over the budget the page sent.
+        self.net.prepare_error = (402, {"detail": {"error": "over_budget", "message":
+                                  "the cheapest live quote for 'pouw-cpu-8b' is 440.92086 HRH; your budget is 100 HRH"}})
+        with self.assertRaises(ask.AskError) as cm:
+            self.quote()
+        self.assertEqual(str(cm.exception),
+                         "The payment couldn't go through: the cheapest live quote for 'pouw-cpu-8b' is "
+                         "440.92086 HRH; your budget is 100 HRH. Your wallet holds 1,234.5 HRH. Your limits: "
+                         "100 HRH per question, 500 HRH left for today. Raise them under Spending limits, "
+                         "or pick a shorter answer or a smaller model.")
+        # Short of coins: the balance, and no advice about limits.
+        self.net.balance_atoms = 12 * COIN
+        self.net.prepare_error = (402, {"detail": {"error": "insufficient_funds", "message":
+                                  "haruhi1x can spend 12 HRH; this request costs 30 HRH"}})
+        with self.assertRaises(ask.AskError) as cm:
+            self.quote()
+        self.assertEqual(str(cm.exception), "The payment couldn't go through: haruhi1x can spend 12 HRH; "
+                                            "this request costs 30 HRH. Your wallet holds 12 HRH.")
 
     def test_daily_limit_counts_past_spending_and_rolls_over(self) -> None:
         ask.save_limits(self.dir, {"max_per_day": 50.0})

@@ -2,9 +2,16 @@
 
 A small page on http://127.0.0.1:8765 that shows what the miner is doing
 (connection, model, jobs, coins earned, payout address), reveals the wallet's
-seed phrase for backup, and lets you change threads, batch slots and the RAM
-offered to the market. Settings are saved to DATA_DIR/settings.json and
+seed phrase for backup, and lets you change the model, threads, batch slots
+and the RAM offered to the market. Settings are saved to DATA_DIR/settings.json and
 applied on restart (the page has a restart button).
+
+Model picker: lists the registry models with a pinned download and marks the
+ones whose RAM floor (min_ram_gb) is above the RAM offered; those can't be
+picked. The new model downloads and is hash-checked on restart. If that
+fails, the launcher drops the pick and goes back to MODEL_ID, so a bad pick
+never leaves the miner unable to start. With MODEL_PATH set (your own GGUF)
+the picker is off.
 
 Stop mining: the miner finishes the jobs in hand and starts again stopped:
 no model loaded, no jobs taken, the page still up with a Start button, and
@@ -46,6 +53,8 @@ STOPPED_FILE = "stopped"  # present: mining was stopped from the page
 STOPPED_ENV = "MINER_STOPPED"  # set across the restart that a stop does
 # settings.json key -> environment variable the worker and capacity code read.
 SETTINGS_ENV = {"n_threads": "N_THREADS", "n_parallel": "N_PARALLEL", "ram_gb": "MINER_RAM_GB"}
+# Saved but not copied into the environment: the launcher reads it itself.
+SETTINGS_KEYS = (*SETTINGS_ENV, "model_id")
 LOCAL_HOSTS = {"127.0.0.1", "localhost", "[::1]", "::1"}
 ATOMS_PER_COIN = 100_000_000
 
@@ -57,7 +66,7 @@ def load_settings(data_dir: Path) -> dict[str, Any]:
         raw = json.loads((data_dir / SETTINGS_FILE).read_text("utf-8"))
     except (OSError, ValueError):
         return {}
-    return {k: raw[k] for k in SETTINGS_ENV if k in raw}
+    return {k: raw[k] for k in SETTINGS_KEYS if k in raw}
 
 
 def apply_settings(data_dir: Path, environ: dict[str, str] | None = None) -> dict[str, Any]:
@@ -67,11 +76,52 @@ def apply_settings(data_dir: Path, environ: dict[str, str] | None = None) -> dic
     env = os.environ if environ is None else environ
     saved = load_settings(data_dir)
     for key, value in saved.items():
-        env[SETTINGS_ENV[key]] = str(value)
+        if key in SETTINGS_ENV:
+            env[SETTINGS_ENV[key]] = str(value)
     return saved
 
 
-def validate_settings(body: Any, cpu_count: int, machine_ram_gb: float | None) -> dict[str, Any]:
+def forget_setting(data_dir: Path, key: str) -> None:
+    """Drop one saved setting (the launcher does this when a picked model fails)."""
+    saved = load_settings(data_dir)
+    if saved.pop(key, None) is None:
+        return
+    path = data_dir / SETTINGS_FILE
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text(json.dumps(saved, indent=2), "utf-8")
+    tmp.replace(path)
+
+
+def model_choices(registry: Path | None = None) -> list[dict[str, Any]]:
+    """Registry models a miner can pick: those with a pinned download and hash."""
+    if registry is None:
+        from miner.launch import REGISTRY as registry
+    try:
+        models = json.loads(Path(registry).read_text("utf-8"))["models"]
+    except (OSError, ValueError, KeyError):
+        return []
+    out = []
+    for m in models:
+        dl = m.get("download") or {}
+        if not dl.get("file") or not m.get("gguf_sha256"):
+            continue
+        out.append({
+            "model_id": m["model_id"],
+            "description": m.get("description", ""),
+            "min_ram_gb": float(m.get("min_ram_gb") or 0),
+            "download_gb": round(dl["size_bytes"] / 1e9, 1) if dl.get("size_bytes") else None,
+            "work_weight": m.get("work_weight", 1),
+        })
+    return out
+
+
+def validate_settings(body: Any, cpu_count: int, machine_ram_gb: float | None,
+                      choices: list[dict[str, Any]] | None = None,
+                      offered_ram_gb: float | None = None,
+                      current_model_id: str | None = None) -> dict[str, Any]:
+    """Check settings from the page. The model (picked now, or else the one
+    picked or running, `current_model_id`) must fit in the RAM offered: the
+    new `ram_gb` if one is sent, else `offered_ram_gb`."""
     if not isinstance(body, dict):
         raise ValueError("expected a JSON object")
     out: dict[str, Any] = {}
@@ -91,6 +141,16 @@ def validate_settings(body: Any, cpu_count: int, machine_ram_gb: float | None) -
         if not 1 <= gb <= top:
             raise ValueError(f"RAM must be 1..{top:g} GB")
         out["ram_gb"] = gb
+    if "model_id" in body:
+        pick = next((c for c in choices or [] if c["model_id"] == body["model_id"]), None)
+        if pick is None:
+            raise ValueError(f"{body['model_id']!r} is not a model this miner can download")
+        out["model_id"] = pick["model_id"]
+    model = out.get("model_id", current_model_id)
+    floor = next((c["min_ram_gb"] for c in choices or [] if c["model_id"] == model), 0.0)
+    ram = out.get("ram_gb", offered_ram_gb)
+    if ram is not None and floor > ram:
+        raise ValueError(f"{model} needs at least {floor:g} GB of RAM offered")
     if not out:
         raise ValueError("nothing to change")
     return out
@@ -190,7 +250,8 @@ class MinerState:
     def __init__(self, *, worker: Any, pull: Any, gateway: str, chain_url: str,
                  payout_address: str, data_dir: Path, wallet_path: Path | None,
                  machine_ram_gb: float | None, http: Any = None,
-                 frontier_url: str = "", frontier_link: str = "", stopped: bool = False) -> None:
+                 frontier_url: str = "", frontier_link: str = "", stopped: bool = False,
+                 model_locked: bool = False, model_note: str = "") -> None:
         # Frontier card: only on the founder's box, where FRONTIER_TRACKER_URL
         # points at scripts/frontier_tracker.py. Outside miners never see it.
         self.frontier_url = frontier_url.rstrip("/")
@@ -200,6 +261,8 @@ class MinerState:
         self.worker = worker
         self.pull = pull
         self.stopped = stopped  # started stopped from the page: no model, no jobs
+        self.model_locked = model_locked  # MODEL_PATH set: the picker is off
+        self.model_note = model_note  # why a picked model was dropped at start, if it was
         self.gateway = gateway
         self.chain_url = chain_url.rstrip("/")
         self.payout_address = payout_address
@@ -258,6 +321,7 @@ class MinerState:
             "n_threads": getattr(w, "n_threads", None),
             "n_parallel": getattr(w, "parallel", None),
             "ram_gb": _offered_ram_gb(),
+            "model_id": getattr(w, "model_id", None),
         }
         saved = load_settings(self.data_dir)
         return {
@@ -281,7 +345,9 @@ class MinerState:
             "wallet_path": str(self.wallet_path) if self.wallet_path else None,
             "running": running,
             "saved": saved,
-            "restart_needed": not self.stopped and any(running.get(k) != v for k, v in saved.items()),
+            "restart_needed": not self.stopped and any(
+                running.get(k) != v for k, v in saved.items() if k != "model_id" or not self.model_locked),
+            "models": {"choices": model_choices(), "locked": self.model_locked, "note": self.model_note},
             "limits": {"cpu_count": self.cpu_count, "machine_ram_gb": self.machine_ram_gb},
             "frontier": self.frontier(),
         }
@@ -392,7 +458,12 @@ def make_handler(state: MinerState, restart: Callable[[], None]) -> type[BaseHTT
                 return self._json(400, {"error": "bad JSON"})
             if self.path == "/api/settings":
                 try:
-                    changes = validate_settings(body, state.cpu_count, state.machine_ram_gb)
+                    if "model_id" in body and state.model_locked:
+                        raise ValueError("MODEL_PATH is set: this miner serves its own file")
+                    current = None if state.model_locked else load_settings(state.data_dir).get(
+                        "model_id", getattr(state.worker, "model_id", None))
+                    changes = validate_settings(body, state.cpu_count, state.machine_ram_gb,
+                                                model_choices(), _offered_ram_gb(), current)
                 except (ValueError, TypeError) as exc:
                     return self._json(400, {"error": str(exc)})
                 return self._json(200, {"saved": save_settings(state.data_dir, changes)})
@@ -520,6 +591,8 @@ summary{cursor:pointer;color:var(--mute);margin-top:14px}
   <p class="note">The seed phrase restores this wallet. Write it down on paper and keep it offline. Anyone who sees it can spend your coins.</p>
   <div id="seed"><code id="seedtext"></code></div></div></section>
  <section class="card wide"><h2>Settings</h2>
+  <label for="pickmodel">Model</label><select id="pickmodel" style="width:100%"></select>
+  <p class="note" id="modelnote"></p>
   <label for="threads">CPU threads <b id="vthreads"></b></label><input type="range" id="threads" min="1">
   <label for="slots">Batch slots (jobs at once) <b id="vslots"></b></label><input type="range" id="slots" min="1" max="16">
   <label for="ram">RAM offered to the network <b id="vram"></b></label><input type="range" id="ram" min="1" step="1">
@@ -547,6 +620,16 @@ function renderFrontier(f){const box=$("frontier");box.hidden=!f;if(!f)return;
  if(f.error)$("fexplain").textContent+=" ("+f.error+")"}
 function bind(id,out,fmt){$(id).oninput=()=>$(out).textContent=fmt($(id).value)}
 bind("threads","vthreads",v=>v);bind("slots","vslots",v=>v);bind("ram","vram",v=>v+" GB");
+let models=null,modelNow=null;
+function renderModels(){const m=models;if(!m)return;const sel=$("pickmodel"),ram=+$("ram").value,keep=sel.value||modelNow;
+ sel.disabled=m.locked;
+ if(m.locked){sel.innerHTML='<option>'+esc(modelNow||"")+'</option>';$("modelnote").textContent="MODEL_PATH is set: this miner serves its own GGUF file. Unset it to pick a model here.";return}
+ sel.innerHTML=m.choices.map(c=>{const fits=c.min_ram_gb<=ram;return '<option value="'+esc(c.model_id)+'"'+(fits?'':' disabled')+'>'+
+  esc(c.model_id)+' · '+esc(c.description)+(c.download_gb?' · '+c.download_gb+' GB download':'')+' · needs '+c.min_ram_gb+' GB'+(fits?'':' (more than offered)')+'</option>'}).join("");
+ if(m.choices.some(c=>c.model_id===keep))sel.value=keep;
+ const c=m.choices.find(x=>x.model_id===sel.value);
+ $("modelnote").textContent=(m.note?m.note+" ":"")+(c&&sel.value!==modelNow?"Saving this switches the model on restart: it downloads "+(c.download_gb?c.download_gb+" GB ":"")+"and checks the file's hash first, and this page is away until that is done. If it fails, the miner goes back to its usual model.":"Only models with a pinned download are listed. Ones needing more RAM than you offer can't be picked: raise the RAM offered first.")}
+$("pickmodel").onchange=renderModels;
 async function refresh(){let s;try{s=await (await fetch("/api/status")).json()}catch(e){$("sub").textContent="miner not reachable";return}
  $("sub").textContent=(s.model_id||"")+" · "+(s.miner_id||"");
  stopped=s.stopped;$("stopstart").textContent=stopped?"Start mining":"Stop mining";$("stopstart").className=stopped?"primary":"";
@@ -564,8 +647,12 @@ async function refresh(){let s;try{s=await (await fetch("/api/status")).json()}c
  if(!loaded){loaded=true;const L=s.limits,v={...s.running,...s.saved};
   $("threads").max=L.cpu_count;$("threads").value=v.n_threads||L.cpu_count;
   $("slots").value=v.n_parallel||4;$("ram").max=Math.max(1,Math.floor(L.machine_ram_gb||64));$("ram").value=Math.round(v.ram_gb||L.machine_ram_gb||8);
-  ["threads","slots","ram"].forEach(id=>$(id).oninput())}}
-$("save").onclick=async()=>{try{await post("/api/settings",{n_threads:+$("threads").value,n_parallel:+$("slots").value,ram_gb:+$("ram").value});$("setnote").textContent="Saved. Restart the miner to apply."}catch(e){$("setnote").textContent="Not saved: "+e.message}};
+  ["threads","slots","ram"].forEach(id=>$(id).oninput());
+  models=s.models;modelNow=s.saved.model_id||s.running.model_id;renderModels();
+  const r=$("ram").oninput;$("ram").oninput=()=>{r();renderModels()}}}
+$("save").onclick=async()=>{const body={n_threads:+$("threads").value,n_parallel:+$("slots").value,ram_gb:+$("ram").value};
+ if(models&&!models.locked&&$("pickmodel").value&&$("pickmodel").value!==modelNow)body.model_id=$("pickmodel").value;
+ try{await post("/api/settings",body);if(body.model_id)modelNow=body.model_id;renderModels();$("setnote").textContent="Saved. Restart the miner to apply."}catch(e){$("setnote").textContent="Not saved: "+e.message}};
 $("restart").onclick=async()=>{$("setnote").textContent="Restarting… the miner finishes the jobs in hand, then reloads the model. This can take a minute.";try{await post("/api/restart")}catch(e){}};
 $("stopstart").onclick=async()=>{
  if(!stopped&&!confirm("Stop mining? The miner finishes the jobs in hand, then unloads the model. This page stays open so you can start it again."))return;

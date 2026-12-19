@@ -37,6 +37,8 @@ When you see `connected to https://gateway.haruhi.io as m-…`, you're mining.
 
 Prefer Compose? `docker compose up -d` in this folder does the same.
 
+Then open **http://127.0.0.1:8765/** in a browser on the same computer to see your dashboard. Docker and Compose both publish it to this computer only. More in [Your dashboard](#your-dashboard).
+
 ## On Windows
 
 The miner runs in Docker Desktop on 64-bit Intel or AMD Windows PCs (the image is x64 only, so Arm-based Windows PCs aren't supported).
@@ -63,7 +65,9 @@ with the amount you want to offer, run `wsl --shutdown` in PowerShell, then star
 
 ## Your dashboard
 
-Open **http://127.0.0.1:8765** in a browser on the same computer. It shows whether you're connected, your model, jobs done, coins earned and your payout address. It can also show your wallet's seed phrase for backup, and has sliders for CPU threads, batch slots and the RAM you offer. Settings are saved in the volume and apply when you press **Restart miner**.
+Open **http://127.0.0.1:8765/** in a browser on the same computer. It shows whether you're connected, your model, jobs done, coins earned and your payout address. It can show your wallet's seed phrase for backup. You can also pick the model and set CPU threads, batch slots and the RAM you offer.
+
+The model list has every model the network pins a download for. A model that needs more RAM than you offer is greyed out: raise the RAM first. Settings are saved in the volume and apply when you press **Restart miner**. A new model is downloaded and checked before it runs. If that fails, the miner goes back to `MODEL_ID`. If you set `MODEL_PATH` to your own model file, the model list is off.
 
 **Stop mining** finishes the jobs in hand, then unloads the model and takes no more jobs. The dashboard stays open, with a **Start mining** button to start again. The stop holds through a container restart or a reboot. Starting the miner yourself from a terminal also starts mining again. While stopped, the miner still answers spot checks on jobs it already did, because a missed check costs that job's pay. The dashboard shows how many jobs can still be checked. Wait until that reaches 0 before you shut the computer down or remove the container. That takes at least half an hour after the last job.
 
@@ -207,7 +211,7 @@ From then on, start the miner with the folder mounted and the passphrase file na
 
 ## Settings
 
-Add any of these to the `docker run` command as `-e NAME=value`. Threads, batch slots and RAM can also be set on the dashboard, and what you save there wins over these:
+Add any of these to the `docker run` command as `-e NAME=value`. The model, threads, batch slots and RAM can also be set on the dashboard, and what you save there wins over these:
 
 | Setting | Default | What it does |
 |---|---|---|
@@ -244,7 +248,7 @@ pip install llama-cpp-python --extra-index-url https://abetlen.github.io/llama-c
 python -m miner.launch --gateway https://gateway.haruhi.io
 ```
 
-Keys and the wallet go to `data/miner/`, and the model goes to `models/`.
+Keys and the wallet go to `data/miner/`, and the model goes to `models/`. The dashboard is at http://127.0.0.1:8765/.
 
 ## How it works
 

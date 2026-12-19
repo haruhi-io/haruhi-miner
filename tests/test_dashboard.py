@@ -11,6 +11,7 @@ import time
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
+from unittest import mock
 
 from miner import dashboard
 from wallet.store import WalletStore
@@ -57,6 +58,38 @@ class SettingsTests(unittest.TestCase):
         saved = dashboard.apply_settings(self.dir, env)
         self.assertEqual(saved, {"n_threads": 6, "ram_gb": 10.0})
         self.assertEqual(env, {"N_THREADS": "6", "MINER_RAM_GB": "10.0"})  # saved wins over env
+
+    def test_model_choices_are_pinned_downloads(self) -> None:
+        ids = [c["model_id"] for c in dashboard.model_choices()]
+        self.assertIn("tinyllama-1.1b-q4", ids)
+        self.assertIn("pouw-cpu-8b", ids)
+        self.assertNotIn("pouw-mock", ids)  # no download
+        self.assertNotIn("pouw-cpu-13b", ids)  # no pinned hash
+
+    def test_model_must_be_listed_and_fit_the_ram(self) -> None:
+        choices = [{"model_id": "small", "min_ram_gb": 2.0}, {"model_id": "big", "min_ram_gb": 72.0}]
+        ok = dashboard.validate_settings({"model_id": "small"}, 16, 128.0, choices, 24.0)
+        self.assertEqual(ok, {"model_id": "small"})
+        with self.assertRaisesRegex(ValueError, "72 GB"):
+            dashboard.validate_settings({"model_id": "big"}, 16, 128.0, choices, 24.0)
+        # the same call that raises the RAM offered may pick it
+        ok = dashboard.validate_settings({"model_id": "big", "ram_gb": 100}, 16, 128.0, choices, 24.0)
+        self.assertEqual(ok, {"ram_gb": 100.0, "model_id": "big"})
+        with self.assertRaisesRegex(ValueError, "not a model"):
+            dashboard.validate_settings({"model_id": "deepseek-r1"}, 16, 128.0, choices, 24.0)
+        # lowering the RAM below the current model's floor is refused
+        with self.assertRaisesRegex(ValueError, "big needs"):
+            dashboard.validate_settings({"ram_gb": 30}, 16, 128.0, choices, 100.0, "big")
+        self.assertEqual(dashboard.validate_settings({"ram_gb": 30}, 16, 128.0, choices, 100.0, "own-label"),
+                         {"ram_gb": 30.0})  # a model not in the list has no floor here
+
+    def test_model_pick_is_saved_not_put_in_env(self) -> None:
+        dashboard.save_settings(self.dir, {"model_id": "pouw-cpu-8b", "n_threads": 4})
+        env = {"MODEL_ID": "tinyllama-1.1b-q4"}
+        self.assertEqual(dashboard.apply_settings(self.dir, env), {"model_id": "pouw-cpu-8b", "n_threads": 4})
+        self.assertEqual(env, {"MODEL_ID": "tinyllama-1.1b-q4", "N_THREADS": "4"})
+        dashboard.forget_setting(self.dir, "model_id")
+        self.assertEqual(dashboard.load_settings(self.dir), {"n_threads": 4})
 
     def test_missing_or_broken_file_is_empty(self) -> None:
         self.assertEqual(dashboard.load_settings(self.dir), {})
@@ -179,6 +212,29 @@ class ServerTests(unittest.TestCase):
         self.assertTrue(s["restart_needed"])
         self.assertEqual(self.req("POST", "/api/settings", {"n_threads": 999})[0], 400)
 
+    def test_model_picker(self) -> None:
+        with mock.patch.object(dashboard, "_offered_ram_gb", return_value=16.0):
+            s = json.loads(self.req("GET", "/api/status")[1])
+            self.assertFalse(s["models"]["locked"])
+            self.assertIn("pouw-cpu-8b", [c["model_id"] for c in s["models"]["choices"]])
+            self.assertFalse(s["restart_needed"])
+            code, raw = self.req("POST", "/api/settings", {"model_id": "pouw-cpu-8b"})
+            self.assertEqual(code, 200, raw)
+            s = json.loads(self.req("GET", "/api/status")[1])
+            self.assertEqual(s["saved"]["model_id"], "pouw-cpu-8b")
+            self.assertTrue(s["restart_needed"])
+            code, raw = self.req("POST", "/api/settings", {"model_id": "gpt-oss-120b"})
+            self.assertEqual(code, 400)
+            self.assertIn("RAM", json.loads(raw)["error"])
+            self.assertEqual(self.req("POST", "/api/settings", {"ram_gb": 4})[0], 400)  # 8B needs 10 GB
+
+    def test_model_picker_off_with_model_path(self) -> None:
+        self.state.model_locked = True
+        self.assertTrue(json.loads(self.req("GET", "/api/status")[1])["models"]["locked"])
+        code, raw = self.req("POST", "/api/settings", {"model_id": "tinyllama-1.1b-q4"})
+        self.assertEqual(code, 400)
+        self.assertIn("MODEL_PATH", json.loads(raw)["error"])
+
     def test_no_frontier_card_for_ordinary_miners(self) -> None:
         s = json.loads(self.req("GET", "/api/status")[1])
         self.assertIsNone(s["frontier"])
@@ -239,6 +295,51 @@ class ServerTests(unittest.TestCase):
         self.assertTrue((self.dir / dashboard.STOPPED_FILE).exists())
         self.assertFalse(dashboard.stopped_requested(self.dir, {}, interactive=True))  # typed in a terminal
         self.assertFalse((self.dir / dashboard.STOPPED_FILE).exists())
+
+
+class LaunchModelTests(unittest.TestCase):
+    """A model picked on the page falls back to MODEL_ID if it won't load."""
+
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+        self.dir = Path(self.tmp.name)
+        self.addCleanup(self.tmp.cleanup)
+
+    def args(self, model_id: str, model_path: str = "") -> SimpleNamespace:
+        return SimpleNamespace(model_id=model_id, model_path=model_path, models_dir=str(self.dir / "m"))
+
+    def test_failed_pick_falls_back_and_is_forgotten(self) -> None:
+        from miner import launch
+
+        dashboard.save_settings(self.dir, {"model_id": "pouw-cpu-8b", "n_threads": 2})
+
+        def fake(model_id, models_dir, log=print):
+            if model_id == "pouw-cpu-8b":
+                raise SystemExit("no space left on device")
+            return Path(models_dir) / "tiny.gguf"
+
+        a = self.args("pouw-cpu-8b")
+        with mock.patch.object(launch, "ensure_model", side_effect=fake):
+            path, note = launch._load_model(a, "tinyllama-1.1b-q4", dashboard, self.dir)
+        self.assertEqual(path.name, "tiny.gguf")
+        self.assertEqual(a.model_id, "tinyllama-1.1b-q4")
+        self.assertIn("no space left", note)
+        self.assertEqual(dashboard.load_settings(self.dir), {"n_threads": 2})
+
+    def test_usual_model_failing_still_stops_the_miner(self) -> None:
+        from miner import launch
+
+        with mock.patch.object(launch, "ensure_model", side_effect=SystemExit("hash mismatch")):
+            with self.assertRaises(SystemExit):
+                launch._load_model(self.args("tinyllama-1.1b-q4"), "tinyllama-1.1b-q4", dashboard, self.dir)
+
+    def test_model_path_wins(self) -> None:
+        from miner import launch
+
+        with mock.patch.object(launch, "ensure_model") as ensure:
+            path, _ = launch._load_model(self.args("x", "/models/own.gguf"), "x", dashboard, self.dir)
+        self.assertEqual(path, Path("/models/own.gguf"))
+        ensure.assert_not_called()
 
 
 if __name__ == "__main__":
