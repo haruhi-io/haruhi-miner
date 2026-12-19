@@ -50,9 +50,14 @@ class WalletAccount:
 
 
 class WalletStore:
-    def __init__(self, path: str | Path = "data/wallet.json", *, prompt: bool = True) -> None:
+    def __init__(self, path: str | Path = "data/wallet.json", *, prompt: bool = True,
+                 passphrase: str | None = None, content: dict | None = None) -> None:
+        """`passphrase` opens a sealed file without asking. `content`: the file's
+        JSON already in hand (picked in a browser); `path` then only names it."""
         self.path = Path(path)
         self._prompt = prompt
+        self._passphrase = passphrase
+        self._content = content
         self._sealer: keyfile.Sealer | None = None
         self._sealer_ready = False
         self.path.parent.mkdir(parents=True, exist_ok=True)
@@ -64,9 +69,10 @@ class WalletStore:
     # ------------------------------------------------------------ file
 
     def _load(self) -> None:
-        if not self.path.exists():
+        if self._content is None and not self.path.exists():
             return
-        raw, self._sealer = keyfile.read_json(self.path, prompt=self._prompt)
+        raw, self._sealer = keyfile.read_json(self.path, prompt=self._prompt, passphrase=self._passphrase,
+                                              raw=self._content)
         self._sealer_ready = True
         saved_net = raw.get("network")
         if saved_net is not None and saved_net != self.network.name:

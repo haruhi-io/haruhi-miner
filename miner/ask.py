@@ -24,6 +24,33 @@ the links and the version and asks you to type `I agree` before the first
 price; the accepted version is kept next to the wallet (`wallet.json.terms.json`,
 wallet/terms.py) and sent with every job. A new version asks again.
 `ASK_ACCEPT_TERMS=VERSION` accepts it without the page.
+
+The key: the page pays from the payout address, so it needs that address's
+key. When DATA_DIR/wallet.json holds it, that is used. When it doesn't
+(MINER_ADDRESS set to another wallet's address), the page offers to pick the
+wallet file that does:
+
+* browse this machine's folders from the page (`browse`): works the same on
+  a headless box reached through an SSH tunnel, since the listing comes from
+  the miner, not the browser; inside Docker it lists the container, so mount
+  the file in first;
+* or pick it with the browser's own file dialog (the browser's machine): the
+  file's content is sent to the miner and kept in memory only, unless
+  "remember" is ticked, which saves a copy (owner-only) in DATA_DIR;
+* or, without any page, `ASK_WALLET=/path/to/wallet.json`.
+
+A picked path is remembered in DATA_DIR/ask_wallet.json. A passphrase is
+never written down: after a restart an encrypted file asks for it again,
+unless HARUHI_PASSPHRASE_FILE holds it.
+
+Sending coins: the same key also signs plain transfers from the payout
+address to any other wallet, in two steps like a question. `send_check`
+reads the balance, the pending spends and the chain's fee and returns what
+would leave the wallet (nothing is signed). `send` signs exactly the reviewed
+amount and fee with the chain's next nonce and broadcasts it (`/tx/send`).
+Sends don't count against the spending limits above (those cap questions);
+the review on the page is the check. Refused while a question is running:
+its payment holds the address's next nonce. ASK=0 turns sending off too.
 """
 
 from __future__ import annotations
@@ -41,6 +68,10 @@ import httpx
 from proto.units import ATOMS_PER_COIN, hrh
 
 LIMITS_FILE = "ask.json"
+WALLET_CHOICE_FILE = "ask_wallet.json"   # {"path": ..., "copy": bool}: the picked key file
+WALLET_COPY_FILE = "ask_wallet_key.json"  # a browser-picked file, when "remember" was ticked
+MAX_WALLET_BYTES = 1_000_000
+MAX_LISTING = 1000
 SPEND_FILE = "ask_spend.jsonl"
 DEFAULT_LIMITS = {"max_per_question": 100.0, "max_per_day": 500.0}
 TEMPERATURE = 0.7
@@ -49,6 +80,7 @@ MAX_PROMPT_CHARS = 8000
 TOKEN_CHOICES = (100, 250, 500, 1000)
 HIDDEN_MODELS = {"pouw-mock", "pouw-auto"}
 HISTORY = 10
+DEFAULT_FEE_ATOMS = 1000     # the chain's MIN_TX_FEE_ATOMS when /work/pending can't be read
 
 
 class AskError(Exception):
@@ -98,35 +130,299 @@ def save_limits(data_dir: Path, changes: dict[str, float]) -> dict[str, float]:
     return merged
 
 
+def open_payout_key(address: str, *, path: Path, passphrase: str | None = None,
+                    content: dict | None = None) -> Any:
+    """The Keypair for `address` from a wallet file (or its uploaded `content`).
+    Raises AskError with a sentence for the page; status 401 means "needs its passphrase"."""
+    from wallet import keyfile
+    from wallet.store import WalletError, WalletStore
+
+    name = path.name
+    try:
+        store = WalletStore(path, prompt=False, passphrase=passphrase or None, content=content)
+    except keyfile.KeyfileError as exc:
+        msg = str(exc)
+        if "is encrypted" in msg:
+            raise AskError(f"{name} is encrypted: type its passphrase.", 401) from None
+        if "wrong passphrase" in msg:
+            raise AskError(f"Wrong passphrase for {name} (or the file was changed).", 401) from None
+        raise AskError(f"Can't open {name}: {msg}") from None
+    except WalletError as exc:
+        raise AskError(str(exc)) from None
+    except FileNotFoundError:
+        raise AskError(f"{path} doesn't exist (any more).", 404) from None
+    except IsADirectoryError:
+        raise AskError(f"{path} is a folder, not a wallet file.") from None
+    except PermissionError:
+        raise AskError(f"The miner isn't allowed to read {path}.", 403) from None
+    except (OSError, ValueError, TypeError, KeyError) as exc:
+        raise AskError(f"{name} isn't a Haruhi wallet file ({type(exc).__name__}).") from None
+    for acct in store.accounts:
+        if acct.address == address:
+            return store.keypair(acct.label)
+    if not store.accounts:
+        raise AskError(f"{name} holds no keys.")
+    held = ", ".join(a.address[:16] + "…" for a in store.accounts[:5])
+    raise AskError(f"{name} doesn't hold the key for this miner's payout address {address}. "
+                   f"It holds: {held}")
+
+
+def parse_coins(value: Any) -> int:
+    """An amount typed in HRH ("12.5", 12.5) as atoms. Exact: no float rounding."""
+    from decimal import Decimal, InvalidOperation
+
+    text = str(value if value is not None else "").strip().replace(",", "").replace("_", "")
+    if text.upper().endswith("HRH"):
+        text = text[:-3].strip()
+    try:
+        d = Decimal(text)
+    except InvalidOperation:
+        raise AskError("type the amount in HRH, like 12.5") from None
+    if not d.is_finite() or d <= 0:
+        raise AskError("the amount must be more than 0")
+    if d > 10**15:  # before the multiply: a huge exponent would overflow it
+        raise AskError("that's more than this wallet holds")
+    atoms = d * ATOMS_PER_COIN
+    if atoms != atoms.to_integral_value():
+        raise AskError("HRH has 8 decimal places at most")
+    return int(atoms)
+
+
+def coins_text(atoms: int) -> str:
+    """`1250000000` -> `"12.5"`: exact, for an input field."""
+    return hrh(atoms)[: -len(" HRH")].replace(",", "")
+
+
+def check_destination(to: str, own: str) -> str:
+    """The address to send to, or AskError with a sentence for the page."""
+    from wallet.address import hrp, is_valid_address
+    from wallet.bech32 import decode_segwit_style
+
+    to = to.strip()
+    if not to:
+        raise AskError("type the address to send to")
+    if is_valid_address(to):
+        if to == own:
+            raise AskError("that's this wallet's own address")
+        return to
+    if is_valid_address(to.lower()):
+        raise AskError("type the address in lowercase (the chain keeps each address in one spelling)")
+    here = hrp()
+    for other in ("haruhi", "testhrh"):
+        if other != here and decode_segwit_style(other, to.lower()) is not None:
+            net = "testnet" if other == "testhrh" else "mainnet"
+            raise AskError(f"that's a {net} address; this miner is on the other network ({here}1…)")
+    raise AskError(f"that isn't a Haruhi address (they start with {here}1 and are checksummed; "
+                   "copy it rather than typing it)")
+
+
+def browse(directory: str | None, data_dir: Path) -> dict[str, Any]:
+    """One folder of the miner's own file system, for picking a wallet file on
+    the page. The listing is the miner machine's (or container's), whatever
+    machine the browser runs on."""
+    raw = (directory or "").strip()
+    d = Path(raw).expanduser() if raw else Path.home()
+    try:
+        d = d.resolve()
+        if not d.is_dir():
+            d = d.parent if d.parent.is_dir() else Path.home()
+        with os.scandir(d) as it:
+            listing = list(it)
+    except PermissionError:
+        raise AskError(f"The miner isn't allowed to open {d}.", 403) from None
+    except OSError as exc:
+        raise AskError(f"Can't open {d}: {exc.strerror or type(exc).__name__}") from None
+    entries = []
+    for e in listing:
+        try:
+            is_dir = e.is_dir()
+        except OSError:
+            continue
+        if not is_dir and not e.name.lower().endswith(".json"):
+            continue  # wallet files are JSON; anything else is noise here
+        entries.append({"name": e.name, "dir": is_dir})
+    entries.sort(key=lambda x: (not x["dir"], x["name"].startswith("."), x["name"].lower()))
+    roots = [("Home", Path.home()), ("Miner data", data_dir)]
+    if os.name == "nt":
+        roots += [(f"{c}:", Path(f"{c}:\\")) for c in "CDEFGH" if Path(f"{c}:\\").exists()]
+    else:
+        roots.append(("/", Path("/")))
+        if Path("/mnt/c").is_dir():  # WSL: the Windows drive
+            roots.append(("Windows C:", Path("/mnt/c")))
+    return {"dir": str(d), "parent": None if d.parent == d else str(d.parent),
+            "entries": entries[:MAX_LISTING], "truncated": len(entries) > MAX_LISTING,
+            "roots": [{"name": n, "dir": str(p)} for n, p in roots if p.is_dir()]}
+
+
+def _save_copy(dest: Path, content: dict) -> None:
+    """Keep a browser-picked wallet file in DATA_DIR, owner-only. An encrypted
+    file is saved as it came, still encrypted; mainnet refuses a plaintext one."""
+    from wallet import keyfile, network, private_file
+
+    if not keyfile.is_sealed(content) and network.current().name == "mainnet":
+        raise AskError("Not remembered: mainnet keys are only kept encrypted. Encrypt the wallet file "
+                       "first, or untick Remember.")
+    tmp = dest.with_name(dest.name + ".tmp")
+    fd = private_file.create(tmp)
+    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        fh.write(json.dumps(content, indent=2) + "\n")
+    os.replace(tmp, dest)
+
+
 class AskService:
     def __init__(self, *, gateway: str, chain_url: str, payout_address: str,
                  wallet_path: Path | None, data_dir: Path,
                  client_factory: Callable[[float], Any] | None = None,
-                 clock: Callable[[], float] = time.time, accept_terms: str = "") -> None:
+                 clock: Callable[[], float] = time.time, accept_terms: str = "",
+                 ask_wallet: str = "") -> None:
         from wallet.terms import TermsStore, store_path_for
 
         self.gateway = gateway.rstrip("/")
         self.chain_url = chain_url.rstrip("/")
         self.address = payout_address
-        self.wallet_path = wallet_path
         self.data_dir = data_dir
+        self.wallet_path: Path | None = None    # the file the key came from (None: in memory only)
+        self._keypair: Any = None
+        self._source = ""                       # "local" | "env" | "picked" | "upload"
+        self._locked: Path | None = None        # a known file that still needs its passphrase
+        self._wallet_note = ""                  # why a remembered or ASK_WALLET file didn't open
         self._client = client_factory or (lambda timeout: httpx.Client(timeout=timeout))
         self._now = clock
         self._lock = threading.Lock()
         self._busy = False                      # a paid job is running
         self._quote: dict[str, Any] | None = None
         self._history: list[dict[str, Any]] = []
+        self._sends: list[dict[str, Any]] = []  # this run's transfers, newest first (memory only)
         self._models: list[dict[str, Any]] = []
         self._models_at = 0.0
         self.accept_terms_flag = accept_terms.strip()
-        self.terms_store = TermsStore(store_path_for(wallet_path) if wallet_path else data_dir / "terms.json")
+        self._terms_store_for = lambda p: TermsStore(store_path_for(p) if p else data_dir / "terms.json")
+        self.terms_store = self._terms_store_for(None)
         self._terms: dict[str, Any] | None = None
         self._terms_at = 0.0
+        self._load_key(wallet_path, ask_wallet.strip())
+
+    # ------------------------------------------------------------ the key
+    def _use(self, keypair: Any, path: Path | None, source: str) -> None:
+        with self._lock:
+            self._keypair, self.wallet_path, self._source = keypair, path, source
+            self._locked, self._wallet_note = None, ""
+            self._quote = None
+            self.terms_store = self._terms_store_for(path)
+
+    def _try(self, path: Path, source: str) -> bool:
+        try:
+            self._use(open_payout_key(self.address, path=path), path, source)
+            return True
+        except AskError as exc:
+            if exc.status == 401:
+                self._locked = path
+            self._wallet_note = f"{path}: {exc}"
+            return False
+
+    def _load_key(self, local: Path | None, env_path: str) -> None:
+        """At start: the miner's own wallet, else ASK_WALLET, else the file picked on the page."""
+        if local is not None and local.is_file() and self._try(local, "local"):
+            return
+        if env_path:
+            self._try(Path(env_path).expanduser(), "env")
+            return  # set by the operator: a remembered page choice doesn't override it
+        choice = self._remembered()
+        if choice:
+            self._try(Path(choice["path"]), "upload" if choice.get("copy") else "picked")
+
+    def _remembered(self) -> dict[str, Any] | None:
+        try:
+            raw = json.loads((self.data_dir / WALLET_CHOICE_FILE).read_text("utf-8"))
+        except (OSError, ValueError):
+            return None
+        return raw if isinstance(raw, dict) and isinstance(raw.get("path"), str) else None
+
+    def _remember(self, path: Path, copy: bool) -> None:
+        dest = self.data_dir / WALLET_CHOICE_FILE
+        tmp = dest.with_suffix(".tmp")
+        tmp.write_text(json.dumps({"path": str(path), "copy": copy}, indent=2), "utf-8")
+        tmp.replace(dest)
+
+    def choose_wallet(self, body: Any) -> dict[str, Any]:
+        """Use the wallet file picked on the page: `path` on this machine, or the
+        `content` of a file picked in the browser (`name`, `remember`)."""
+        if not isinstance(body, dict):
+            raise AskError("expected a JSON object")
+        if self._source == "local":
+            raise AskError("This miner already pays from its own wallet file.", 409)
+        if self._source == "env":
+            raise AskError("ASK_WALLET names the key file for this miner; change it there.", 409)
+        if self._busy:
+            raise AskError("a question is still running; wait for its answer", 409)
+        passphrase = str(body.get("passphrase") or "")
+        if "content" in body:
+            text = str(body.get("content") or "")
+            if len(text.encode()) > MAX_WALLET_BYTES:
+                raise AskError("that file is too big to be a wallet file")
+            name = Path(str(body.get("name") or "wallet.json")).name or "wallet.json"
+            try:
+                content = json.loads(text)
+            except ValueError:
+                raise AskError(f"{name} isn't a Haruhi wallet file (not JSON).") from None
+            if not isinstance(content, dict):
+                raise AskError(f"{name} isn't a Haruhi wallet file.")
+            keypair = open_payout_key(self.address, path=self.data_dir / name, passphrase=passphrase,
+                                      content=content)
+            if body.get("remember"):
+                copy = self.data_dir / WALLET_COPY_FILE
+                _save_copy(copy, content)
+                self._remember(copy, copy=True)
+                self._use(keypair, copy, "upload")
+            else:
+                self._forget_files()
+                self._use(keypair, None, "upload")
+        else:
+            raw = str(body.get("path") or "").strip()
+            if not raw:
+                raise AskError("pick a file first")
+            path = Path(raw).expanduser()
+            if not path.is_absolute():
+                raise AskError("give the full path of the file")
+            keypair = open_payout_key(self.address, path=path, passphrase=passphrase)
+            self._forget_files(keep_choice=True)
+            self._remember(path, copy=False)
+            self._use(keypair, path, "picked")
+        return self.wallet_status()
+
+    def _forget_files(self, keep_choice: bool = False) -> None:
+        (self.data_dir / WALLET_COPY_FILE).unlink(missing_ok=True)
+        if not keep_choice:
+            (self.data_dir / WALLET_CHOICE_FILE).unlink(missing_ok=True)
+
+    def forget_wallet(self) -> dict[str, Any]:
+        """Stop paying from the picked file; delete the copy this page saved, if any."""
+        if self._source in ("local", "env"):
+            raise AskError("This key isn't picked on the page (it's the miner's own wallet, or ASK_WALLET); "
+                           "nothing to forget here.", 409)
+        if self._busy:
+            raise AskError("a question is still running; wait for its answer", 409)
+        self._forget_files()
+        with self._lock:
+            self._keypair, self.wallet_path, self._source, self._locked = None, None, "", None
+            self._wallet_note, self._quote = "", None
+            self.terms_store = self._terms_store_for(None)
+        return self.wallet_status()
+
+    def wallet_status(self) -> dict[str, Any]:
+        return {
+            "source": self._source or None,
+            "path": str(self.wallet_path) if self.wallet_path else None,
+            "locked": str(self._locked) if self._locked else None,
+            "note": self._wallet_note or None,
+            "can_pick": self._source not in ("local", "env"),
+            "data_dir": str(self.data_dir),
+        }
 
     # ------------------------------------------------------------ state
     @property
     def enabled(self) -> bool:
-        return self.wallet_path is not None and self.wallet_path.is_file()
+        return self._keypair is not None
 
     def spent_24h_atoms(self) -> int:
         cutoff = self._now() - 86400
@@ -257,11 +553,13 @@ class AskService:
             "enabled": self.enabled,
             "why_disabled": None if self.enabled else
             "This miner pays out to an address whose key isn't on this machine (MINER_ADDRESS), so it can't pay from it.",
+            "wallet": self.wallet_status(),
             "limits": limits,
             "spent_24h": self.spent_24h_atoms() / ATOMS_PER_COIN,
             "token_choices": list(TOKEN_CHOICES),
             "busy": self._busy,
             "history": list(self._history),
+            "sends": list(self._sends),
         }
         try:
             out["models"] = self.models()
@@ -302,7 +600,7 @@ class AskService:
         from wallet.selfpay import GatewayError, SelfPayRefused, chain_tip, check_request, prepare
 
         if not self.enabled:
-            raise AskError("this miner has no local payout wallet to pay from", 409)
+            raise AskError("pick the wallet file that holds the payout key first", 409)
         if not isinstance(body, dict):
             raise AskError("expected a JSON object")
         prompt = str(body.get("prompt") or "").strip()
@@ -383,7 +681,6 @@ class AskService:
     # ------------------------------------------------------------ step 2
     def pay(self, body: Any) -> dict[str, Any]:
         from wallet.selfpay import GatewayError, run, sign_request, verify_answer
-        from wallet.store import WalletStore
 
         job_id = str((body or {}).get("job_id") or "") if isinstance(body, dict) else ""
         with self._lock:
@@ -399,12 +696,13 @@ class AskService:
             if total_atoms > self._cap_atoms():
                 self._quote = None
                 raise AskError("this would go over your spending limit; get a new price", 409)
-            self._quote, self._busy = None, True
+            if self._keypair is None:
+                self._quote = None
+                raise AskError("pick the wallet file that holds the payout key first", 409)
+            self._quote, self._busy, keypair = None, True, self._keypair
         started = self._now()
         try:
-            store = WalletStore(self.wallet_path)
-            acct = store.get(address=self.address)
-            tx = None if q["_pay"].get("bootstrap") else sign_request(q["_pay"], store.keypair(acct.label))
+            tx = None if q["_pay"].get("bootstrap") else sign_request(q["_pay"], keypair)
             try:
                 with self._client(300.0) as c:
                     out = run(self.gateway, job_id, tx, client=c)
@@ -431,6 +729,126 @@ class AskService:
             entry["cut_off"] = entry["tokens"] is not None and entry["tokens"] >= q["max_tokens"]
             with self._lock:
                 self._history = ([entry] + self._history)[:HISTORY]
+            return entry
+        finally:
+            with self._lock:
+                self._busy = False
+
+
+    # ------------------------------------------------------------ sending coins
+    def _spendable(self, client: Any) -> dict[str, int]:
+        """Balance, what pending spends already claim, the next nonce and the fee, from the chain."""
+        try:
+            bal = client.get(f"{self.chain_url}/wallet/balance/{self.address}")
+            bal.raise_for_status()
+            n = client.get(f"{self.chain_url}/wallet/nonce/{self.address}")
+            n.raise_for_status()
+            nonce = n.json()
+            balance = int(bal.json().get("atoms") or 0)
+            pending = int(nonce.get("pending_spend_atoms") or 0)
+            next_nonce = int(nonce["next_nonce"])
+        except Exception as exc:  # noqa: BLE001 - no balance, no send
+            raise AskError(f"can't read this wallet's balance from the chain ({type(exc).__name__}); "
+                           "try again in a moment", 502) from None
+        try:
+            w = client.get(f"{self.chain_url}/work/pending")
+            w.raise_for_status()
+            fee = int(w.json().get("min_tx_fee_atoms") or DEFAULT_FEE_ATOMS)
+        except Exception:  # noqa: BLE001 - the chain's default; it refuses a fee too low anyway
+            fee = DEFAULT_FEE_ATOMS
+        return {"balance": balance, "pending": pending, "nonce": next_nonce, "fee": fee,
+                "available": max(0, balance - pending)}
+
+    def _send_fields(self, body: Any) -> tuple[str, str]:
+        from wallet.tx import _check_memo
+
+        if not isinstance(body, dict):
+            raise AskError("expected a JSON object")
+        to = check_destination(str(body.get("to") or ""), self.address)
+        memo = str(body.get("memo") or "").strip()
+        bad = _check_memo(memo)
+        if bad:
+            raise AskError(bad)
+        return to, memo
+
+    def send_check(self, body: Any) -> dict[str, Any]:
+        """What sending `coins` (or `all`) to `to` would move. Nothing is signed.
+        With `all` and no `to`, only works out the most that can be sent."""
+        if self._keypair is None:
+            raise AskError("pick the wallet file that holds the payout key first", 409)
+        if not isinstance(body, dict):
+            raise AskError("expected a JSON object")
+        send_all = bool(body.get("all"))
+        if send_all and not str(body.get("to") or "").strip():
+            to, memo = "", ""
+        else:
+            to, memo = self._send_fields(body)
+        with self._client(15.0) as c:
+            s = self._spendable(c)
+        if send_all:
+            atoms = s["available"] - s["fee"]
+            if atoms <= 0:
+                raise AskError(f"nothing to send: this wallet has {hrh(s['available'])} free, "
+                               f"and a transfer burns a {hrh(s['fee'])} fee")
+        else:
+            atoms = parse_coins(body.get("coins"))
+        total = atoms + s["fee"]
+        if total > s["available"]:
+            held = f" ({hrh(s['pending'])} of it is already on its way out)" if s["pending"] else ""
+            raise AskError(f"not enough coins: {hrh(atoms)} plus the {hrh(s['fee'])} fee is {hrh(total)}, "
+                           f"and this wallet has {hrh(s['available'])} free{held}", 409)
+        return {
+            "to": to, "memo": memo, "atoms": atoms, "fee_atoms": s["fee"], "total_atoms": total,
+            "coins": coins_text(atoms), "amount": hrh(atoms), "fee": hrh(s["fee"]), "total": hrh(total),
+            "available": hrh(s["available"]), "after": hrh(s["available"] - total),
+        }
+
+    def send(self, body: Any) -> dict[str, Any]:
+        """Sign and broadcast the reviewed transfer: exactly `atoms` and `fee_atoms` to `to`."""
+        from wallet.tx import build_signed_transfer
+
+        to, memo = self._send_fields(body)
+        try:
+            atoms, fee = int(body.get("atoms")), int(body.get("fee_atoms"))
+        except (TypeError, ValueError):
+            raise AskError("review the transfer first") from None
+        if atoms <= 0 or fee < 0:
+            raise AskError("review the transfer first")
+        with self._lock:
+            if self._keypair is None:
+                raise AskError("pick the wallet file that holds the payout key first", 409)
+            if self._busy:
+                raise AskError("a question is running and its payment holds this wallet's next "
+                               "transaction; send once its answer is in", 409)
+            # An open price was signed for by the gateway with the nonce this send takes.
+            self._quote, self._busy, keypair = None, True, self._keypair
+        try:
+            with self._client(15.0) as c:
+                s = self._spendable(c)
+                if fee < s["fee"]:
+                    raise AskError(f"the chain's fee is now {hrh(s['fee'])}; review the transfer again", 409)
+                if atoms + fee > s["available"]:
+                    raise AskError(f"not enough coins any more: this wallet has {hrh(s['available'])} free; "
+                                   "review the transfer again", 409)
+                tx = build_signed_transfer(keypair=keypair, from_address=self.address, to_address=to,
+                                           atoms=atoms, nonce=s["nonce"], fee_atoms=fee, memo=memo)
+                try:
+                    r = c.post(f"{self.chain_url}/tx/send", json=tx.model_dump())
+                except httpx.HTTPError as exc:
+                    raise AskError(f"lost the chain while sending ({type(exc).__name__}). It may still "
+                                   f"have arrived: look for transaction {tx.txid[:16]}… on the explorer "
+                                   "before sending again.", 502) from None
+                if r.status_code >= 400:
+                    try:
+                        detail = r.json()
+                        detail = detail.get("detail", detail) if isinstance(detail, dict) else detail
+                    except ValueError:
+                        detail = getattr(r, "text", "") or r.status_code
+                    raise AskError(f"the chain refused the transfer: {detail}", 502 if r.status_code >= 500 else 409)
+            entry = {"t": self._now(), "to": to, "atoms": atoms, "fee_atoms": fee, "amount": hrh(atoms),
+                     "fee": hrh(fee), "memo": memo, "txid": tx.txid}
+            with self._lock:
+                self._sends = ([entry] + self._sends)[:HISTORY]
             return entry
         finally:
             with self._lock:
@@ -479,4 +897,5 @@ def from_env(*, gateway: str, chain_url: str, payout_address: str, wallet_path: 
         return None
     return AskService(gateway=gateway, chain_url=chain_url, payout_address=payout_address,
                       wallet_path=wallet_path, data_dir=data_dir,
-                      accept_terms=os.getenv("ASK_ACCEPT_TERMS", ""))
+                      accept_terms=os.getenv("ASK_ACCEPT_TERMS", ""),
+                      ask_wallet=os.getenv("ASK_WALLET", ""))

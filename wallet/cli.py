@@ -136,7 +136,7 @@ def cmd_send(args: argparse.Namespace) -> None:
     with httpx.Client(timeout=10.0) as client:
         nonce_resp = client.get(f"{chain}/wallet/nonce/{acct.address}")
         nonce_resp.raise_for_status()
-        nonce = int(nonce_resp.json()["nonce"])
+        nonce = int(nonce_resp.json()["next_nonce"])  # counts transfers still in the mempool
         kp = Keypair(acct.private_key_hex, acct.public_key_hex)
         tx = build_signed_transfer(
             keypair=kp,

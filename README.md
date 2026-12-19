@@ -108,6 +108,18 @@ Only the amounts you spend are written to disk (`/data/ask_spend.jsonl`, to enfo
 
 The Ask box only works when the payout key is in the miner's volume. If you set `MINER_ADDRESS` to an address from another wallet, the page says it can't pay. Add `-e ASK=0` to the start command to turn the Ask box off entirely.
 
+## Send coins to another wallet
+
+Under the payout wallet, the **Send coins** box moves coins from your payout address to any other address: a wallet of your own, an exchange, or someone else's.
+
+1. Paste the address, type the amount in HRH (or press **Max** to send everything except the fee), and add a memo if the receiver asks for one, such as an exchange's deposit tag. The memo is up to 64 characters and is public on the chain.
+2. Press **Review**. The page shows the amount, the fee, the total that leaves your wallet and what is left. Nothing is signed yet.
+3. Press **Send now**. Your wallet signs exactly what you reviewed. The transfer goes into the next block, and the page links it on the block explorer.
+
+A transfer can't be undone, so check the address. Each one burns the chain's small fee (0.00001 HRH). The page checks that the address belongs to the network your miner is on. It refuses an address it can't read, your own address, and an amount above what your wallet holds, counting payments already on their way out.
+
+Sends are signed with the same key as the Ask box: if the Ask box can pay, the Send box can send. They don't count against the spending limits: those only cap questions. A send is refused while a question is running, because that question's payment holds your wallet's next transaction. `-e ASK=0` turns sending off too.
+
 ## Use Haruhi from your own code and apps
 
 Anything that talks to the OpenAI API (the `openai` libraries, chat apps, editor plugins, agent frameworks) can use the Haruhi network through a small endpoint on your own computer. It pays for each request from your wallet: there is no account, no API key from anyone, and nobody holds coins for you.

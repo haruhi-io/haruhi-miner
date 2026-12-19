@@ -141,11 +141,18 @@ def sealer_for(path: Path, *, sealed_on_disk: bool, prompt: bool) -> Sealer | No
     return Sealer(pw)
 
 
-def read_json(path: Path, *, prompt: bool = True) -> tuple[dict, Sealer | None]:
-    """Read a key file, sealed or not. Returns (content, sealer to write it back with)."""
-    raw = json.loads(path.read_text(encoding="utf-8"))
+def read_json(path: Path, *, prompt: bool = True, passphrase: str | None = None,
+              raw: dict | None = None) -> tuple[dict, Sealer | None]:
+    """Read a key file, sealed or not. Returns (content, sealer to write it back with).
+    `passphrase`: opens a sealed file without asking (a page that took it).
+    `raw`: the file's JSON already in hand (uploaded); `path` then only names it."""
+    if raw is None:
+        raw = json.loads(path.read_text(encoding="utf-8"))
     sealed = is_sealed(raw)
-    sealer = sealer_for(path, sealed_on_disk=sealed, prompt=prompt)
+    if sealed and passphrase:
+        sealer: Sealer | None = Sealer(passphrase)
+    else:
+        sealer = sealer_for(path, sealed_on_disk=sealed, prompt=prompt)
     return (sealer.open(raw) if sealed else raw), sealer
 
 
