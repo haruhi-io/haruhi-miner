@@ -36,7 +36,13 @@ jobs:
         uses: docker/metadata-action@v5
         with:
           images: ghcr.io/${{ github.repository_owner }}/haruhi-miner
+          # One tag per network, so an auto-updating miner never changes
+          # network by itself. main builds the testnet image: `:testnet`, plus
+          # `:latest`, an alias kept for miners installed before the split.
+          # `:latest` stays the testnet image for good. The mainnet image is
+          # only ever published as `:mainnet`.
           tags: |
+            type=raw,value=testnet,enable={{is_default_branch}}
             type=raw,value=latest,enable={{is_default_branch}}
             type=ref,event=tag
             type=sha,format=short

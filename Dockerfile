@@ -1,7 +1,7 @@
 # Haruhi miner. Pulls jobs from the gateway: no open ports needed.
 #
 #   docker run -d --name haruhi-miner --restart unless-stopped \
-#     -p 127.0.0.1:8765:8765 -v haruhi-miner:/data ghcr.io/haruhi-io/haruhi-miner:latest
+#     -p 127.0.0.1:8765:8765 -v haruhi-miner:/data ghcr.io/haruhi-io/haruhi-miner:testnet
 #
 # First start downloads the model into /data/models and checks its pinned hash,
 # then creates /data/node.json (miner identity) and /data/wallet.json (payouts).

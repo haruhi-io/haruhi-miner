@@ -8,7 +8,7 @@
 name: haruhi-miner
 services:
   miner:
-    image: ghcr.io/haruhi-io/haruhi-miner:latest
+    image: ghcr.io/haruhi-io/haruhi-miner:testnet
     restart: unless-stopped
     environment:
       GATEWAY_URL: ${GATEWAY_URL:-https://gateway.haruhi.io}
