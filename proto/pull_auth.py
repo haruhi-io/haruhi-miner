@@ -1,4 +1,4 @@
-"""Signed requests between pull miners and the gateway (ROADMAP 1.7)."""
+"""Signed requests between pull miners and the gateway."""
 
 from __future__ import annotations
 

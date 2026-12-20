@@ -47,7 +47,7 @@ ENV PYTHONPATH=/app \
     N_PARALLEL=4 \
     N_CTX=2048 \
     DASHBOARD_HOST=0.0.0.0
-# Dashboard (ROADMAP 1.9). Publish it to this machine only: -p 127.0.0.1:8765:8765
+# Dashboard. Publish it to this machine only: -p 127.0.0.1:8765:8765
 EXPOSE 8765
 VOLUME ["/data"]
 CMD ["python", "-m", "miner.launch"]

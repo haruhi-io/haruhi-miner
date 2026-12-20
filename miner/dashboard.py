@@ -1,4 +1,4 @@
-"""Local miner dashboard (ROADMAP 1.9).
+"""Local miner dashboard.
 
 A small page on http://127.0.0.1:8765 that shows what the miner is doing
 (connection, model, jobs, coins earned, payout address), reveals the wallet's
@@ -22,7 +22,7 @@ job's pay and part of the deposit). The stop is kept in DATA_DIR/stopped, so
 a Docker restart or a reboot doesn't quietly start mining again; starting
 the miner by hand from a terminal clears it.
 
-Standard library only. Becomes the UI of the desktop miner (ROADMAP 1.10).
+Standard library only. Becomes the UI of the desktop miner.
 
 Safety: it binds to 127.0.0.1 by default (the Docker image binds 0.0.0.0
 inside the container; publish it as -p 127.0.0.1:8765:8765). Every request

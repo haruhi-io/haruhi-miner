@@ -30,7 +30,7 @@
       "suggested_price_atoms_per_1k": 100000,
       "work_weight": 3,
       "gguf_sha256": "d98cdcbd03e17ce47681435b5150e34c1417f50b5c0019dd560e4882c5745785",
-      "description": "Qwen3-8B Q4_K_M, thinking off (GO-LIVE 3.14, pinned 2026-11-28)",
+      "description": "Qwen3-8B Q4_K_M, thinking off (pinned 2026-11-28)",
       "license": "apache-2.0",
       "disable_thinking": true,
       "download": {

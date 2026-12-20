@@ -14,7 +14,7 @@ side and docs/pouw.md "Paying with your own coins".
 
 After the answer comes back, `verify_answer` checks it without trusting the
 gateway: the text hashes to what the miner signed for this job, and the votes
-are signed by validators the chain drew for it (GO-LIVE 3.1 / 3.5b).
+are signed by validators the chain drew for it.
 `pay_and_run` takes several gateways and moves on when one is down.
 
 The wallet also keeps the gateway from steering who handles the job:

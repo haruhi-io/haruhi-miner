@@ -1,4 +1,4 @@
-"""Join a Haruhi network as a miner: one command, no open ports (ROADMAP 1.7).
+"""Join a Haruhi network as a miner: one command, no open ports.
 
     python -m miner.launch --gateway https://gateway.example
     docker run -v haruhi:/data -e GATEWAY_URL=https://gateway.example ghcr.io/<you>/haruhi-miner
@@ -240,7 +240,7 @@ def _start_reveals(worker, chain_url: list[str], stop: threading.Event) -> None:
 
 def _start_validator(address: str, data_dir: Path, gateways: list[str], stop: threading.Event,
                      worker=None) -> None:
-    """Judge jobs as `address` (GO-LIVE 3.5b) when this machine holds its key.
+    """Judge jobs as `address` when this machine holds its key.
     The chain draws committees from addresses that did recent work, so the
     payout key is the validator key. VALIDATE=0 turns it off."""
     if os.getenv("VALIDATE", "1").strip().lower() in ("0", "false", "no", "off"):

@@ -1,4 +1,4 @@
-"""Validator side of the open pool (GO-LIVE 3.5b): judge jobs you were drawn for.
+"""Validator side of the open pool: judge jobs you were drawn for.
 
 A miner that holds its payout key runs this next to mining. The chain draws
 each job's committee from addresses that did useful work recently, so the

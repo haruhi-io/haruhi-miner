@@ -13,7 +13,7 @@ from pydantic import BaseModel, Field
 
 # The only job kinds a node accepts in a block. A constant, not an
 # environment setting: adding a kind is a code release that node operators
-# choose to run (docs/JOB-KINDS.md).
+# choose to run.
 ACCEPTED_JOB_KINDS = frozenset({"text"})
 DEFAULT_JOB_KIND = "text"
 
@@ -24,8 +24,8 @@ def job_kind_accepted(kind: object) -> bool:
 
 
 # Kind-specific parameters, always in the commitment. Text jobs use {}.
-# `image_sha256` is the hash of the exact image bytes for a later vision kind
-# (docs/JOB-KINDS.md). Unknown keys are refused so a reveal can't put free-form
+# `image_sha256` is the hash of the exact image bytes for a later vision kind.
+# Unknown keys are refused so a reveal can't put free-form
 # data on chain.
 ALLOWED_JOB_PARAM_KEYS = frozenset({"image_sha256"})
 _HEX64 = frozenset("0123456789abcdef")
@@ -107,7 +107,7 @@ class ChatCompletionRequest(BaseModel):
         default=None, description="Budget in atoms (1 HRH = 100,000,000 atoms). Refused with 402 if the job costs more."
     )
     max_price_coins: float | None = Field(default=None, description="The same budget in HRH.")
-    # Jump the queue (ROADMAP 4.11): extra paid on top of the price and burned
+    # Jump the queue: extra paid on top of the price and burned
     # in full. When a miner has jobs waiting, the highest priority goes first.
     # It doesn't change work units, so it can't move block rewards.
     priority_atoms: int = Field(
@@ -120,7 +120,7 @@ class ChatCompletionRequest(BaseModel):
 
 class InferenceJob(BaseModel):
     job_id: str = Field(default_factory=lambda: str(uuid.uuid4()))
-    # What kind of work this is. Only "text" is accepted (docs/JOB-KINDS.md).
+    # What kind of work this is. Only "text" is accepted.
     # Always in the commitment, so a payment and every vote cover it.
     job_kind: str = DEFAULT_JOB_KIND
     # Kind-specific parameters. Always in the commitment. Text jobs use {}.
@@ -133,11 +133,11 @@ class InferenceJob(BaseModel):
     escrow_atoms: int = 0
     requester: str = "gateway"
     status: JobStatus = JobStatus.PENDING
-    # Work units per output token, set by the gateway from its catalog
-    # (GO-LIVE 3.8); 1 for an uncatalogued model. Not part of the commitment;
+    # Work units per output token, set by the gateway from its catalog;
+    # 1 for an uncatalogued model. Not part of the commitment;
     # miners ignore it.
     work_weight: int = 1
-    # Extra burned to jump the queue (ROADMAP 4.11); included in escrow_atoms.
+    # Extra burned to jump the queue; included in escrow_atoms.
     priority_atoms: int = 0
     # Sealed prompt (proto/sealing.py): `prompt` stays empty, the gateway
     # relays ciphertext, and the commitment covers prompt_sha256 instead.
@@ -371,7 +371,7 @@ class Attestation(BaseModel):
     payout_address: str = ""
     work_units: int = 0
     job_kind: str = DEFAULT_JOB_KIND
-    # Proof the chain checks itself once signed work is active (GO-LIVE 3.1):
+    # Proof the chain checks itself once signed work is active:
     # the miner's signed receipt and the block whose hash drew the committee.
     job_commitment: str = ""
     job_inner: str = ""  # the commitment without its seed height (bind_seed)

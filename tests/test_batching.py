@@ -1,4 +1,4 @@
-"""Continuous batching (ROADMAP 1.6h): several jobs generated at once."""
+"""Continuous batching: several jobs generated at once."""
 
 from __future__ import annotations
 

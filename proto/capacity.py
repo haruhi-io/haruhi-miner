@@ -63,7 +63,7 @@ class ModelInfo(BaseModel):
     # Where miners fetch the GGUF: {"repo": HF repo, "file": name, "size_bytes": n}.
     # gguf_sha256 pins the exact file; a mismatch is deleted and refused.
     download: dict[str, Any] | None = None
-    # Work units per output token (GO-LIVE 3.8): a bigger model's token costs
+    # Work units per output token: a bigger model's token costs
     # and earns more. Rule: round(sqrt(total parameters in billions)), min 1.
     work_weight: int = Field(default=1, ge=1)
 

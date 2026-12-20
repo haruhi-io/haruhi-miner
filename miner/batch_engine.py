@@ -1,4 +1,4 @@
-"""Continuous batching on one llama.cpp model (ROADMAP 1.6h).
+"""Continuous batching on one llama.cpp model.
 
 Before: one request at a time, others wait in line. On a CPU, generating a
 token is limited by reading the weights from RAM, so serving one request

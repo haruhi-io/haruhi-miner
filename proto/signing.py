@@ -13,7 +13,7 @@ Ed25519 and ML-DSA-65 together (post-quantum, haruhi_wallet/keys.py):
   useful work recently (chain/committee.py).
 * a **gateway** signs the release of a self-pay hold it placed.
 
-The chain checks all of these from the signatures alone (GO-LIVE 3.1).
+The chain checks all of these from the signatures alone.
 """
 
 from __future__ import annotations
@@ -39,7 +39,7 @@ def result_message(*, job_id: str, job_commitment: str, job_kind: str, model_id:
                    trace_len: int = 0) -> bytes:
     """`trace_root` / `trace_len` commit the miner to its logit trace
     (proto/trace.py) before anyone picks a position to check. `job_kind` is
-    the kind the job committed to (docs/JOB-KINDS.md)."""
+    the kind the job committed to."""
     return _msg(RESULT_DOMAIN, {
         "job_id": job_id, "job_commitment": job_commitment, "job_kind": job_kind, "model_id": model_id,
         "output_hash": output_hash, "tokens_generated": int(tokens_generated),

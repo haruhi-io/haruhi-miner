@@ -1,5 +1,5 @@
 # Test, then build and publish ghcr.io/haruhi-io/haruhi-miner.
-# This repo is the only publisher of that image (haruhi-coin no longer pushes it).
+# This repo is the only publisher of that image.
 name: image
 on:
   push:

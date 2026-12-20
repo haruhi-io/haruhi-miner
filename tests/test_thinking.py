@@ -1,4 +1,4 @@
-"""Thinking off for reasoning models (Qwen3, GO-LIVE 3.14)."""
+"""Thinking off for reasoning models (Qwen3)."""
 
 from __future__ import annotations
 

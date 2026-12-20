@@ -1,7 +1,7 @@
 """Asymmetric verification: cheap checks that catch filler, not correct answers.
 
-A validator can't re-run the model (that's spot checks, GO-LIVE 3.4), so it
-looks for what junk actually looks like (GO-LIVE 3.3):
+A validator can't re-run the model (that's spot checks), so it
+looks for what junk actually looks like:
 
 * hard rejects: wrong job or hash, an empty answer, character garbage
 * penalties: echoing the prompt back, looping text, the same long answer
@@ -108,7 +108,7 @@ class JudgeValidator:
         min_similarity: float = 0.05,
         min_chars: int = 24,  # kept for compatibility; short answers are no longer penalized
         memory: int = 5000,
-        keypair=None,  # haruhi_wallet.keys.Keypair: sign votes as that address (GO-LIVE 3.1)
+        keypair=None,  # haruhi_wallet.keys.Keypair: sign votes as that address
         checker=None,  # MinerWorker.spot_check: recompute logits with this machine's model
     ) -> None:
         self.keypair = keypair

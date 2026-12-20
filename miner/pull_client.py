@@ -1,4 +1,4 @@
-"""Miner side of pull mode (ROADMAP 1.7): ask the gateway for work, post answers.
+"""Miner side of pull mode: ask the gateway for work, post answers.
 
 Runs one polling loop per batch slot, so a miner with N_PARALLEL=4 has four
 jobs in hand at once and the batch engine generates them together. Only

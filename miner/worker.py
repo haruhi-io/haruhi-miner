@@ -148,7 +148,7 @@ class MinerWorker:
         self._count_lock = threading.Lock()
         self.in_flight = 0  # running + waiting
         self.max_queue = int(os.getenv("MAX_QUEUE") or 4)
-        # Continuous batching (ROADMAP 1.6h): generate this many jobs at once
+        # Continuous batching: generate this many jobs at once
         # in one llama.cpp context. 1 = the old one-at-a-time path.
         self.n_parallel = max(1, int(os.getenv("N_PARALLEL") or 4))
         self._engine: Any = None
@@ -564,7 +564,7 @@ class MinerWorker:
 
     def _settle(self, job_id: str) -> None:
         """The check window is over: drop the trace (it holds the answer's
-        tokens, GO-LIVE 1.9) and keep only the job id, so it can't run twice."""
+        tokens) and keep only the job id, so it can't run twice."""
         with self._trace_lock:
             rec = self._traces.get(job_id)
             if rec is not None:

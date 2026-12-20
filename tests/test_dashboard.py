@@ -1,4 +1,4 @@
-"""Local miner dashboard (ROADMAP 1.9)."""
+"""Local miner dashboard."""
 
 from __future__ import annotations
 
