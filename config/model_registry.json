@@ -7,7 +7,18 @@
       "suggested_price_atoms_per_1k": 1000,
       "work_weight": 1,
       "gguf_sha256": null,
-      "description": "Deterministic mock backend for protocol tests"
+      "description": "Deterministic mock backend for protocol tests",
+      "tool_format": "hermes"
+    },
+    {
+      "model_id": "pouw-mock-embed",
+      "size_class": "mock",
+      "min_ram_gb": 0,
+      "suggested_price_atoms_per_1k": 1000,
+      "work_weight": 1,
+      "gguf_sha256": null,
+      "description": "Deterministic mock embedding backend for protocol tests",
+      "job_kind": "embed"
     },
     {
       "model_id": "tinyllama-1.1b-q4",
@@ -46,7 +57,8 @@
         "kv_gb_per_layer": 0.017,
         "replicas": 3,
         "manifest_root": null
-      }
+      },
+      "tool_format": "hermes"
     },
     {
       "model_id": "pouw-cpu-13b",
@@ -110,6 +122,24 @@
         "file": "gpt-oss-120b-MXFP4.gguf",
         "revision": "f59990363fbbb67f01bce03e5e7bf0929e3e320b",
         "size_bytes": 63387346208
+      },
+      "tool_format": "harmony"
+    },
+    {
+      "model_id": "nomic-embed-text-v1.5",
+      "size_class": "embed",
+      "min_ram_gb": 1,
+      "suggested_price_atoms_per_1k": 2000,
+      "work_weight": 1,
+      "gguf_sha256": "3e24342164b3d94991ba9692fdc0dd08e3fd7362e0aacc396a9a5c54a544c3b7",
+      "description": "nomic-embed-text v1.5 Q8_0, 768-dimension embeddings (pinned 2026-12-22). Prefix inputs with search_query: or search_document:",
+      "license": "apache-2.0",
+      "job_kind": "embed",
+      "download": {
+        "repo": "nomic-ai/nomic-embed-text-v1.5-GGUF",
+        "file": "nomic-embed-text-v1.5.Q8_0.gguf",
+        "revision": "0188c9bf409793f810680a5a431e7b899c46104c",
+        "size_bytes": 146146432
       }
     }
   ]

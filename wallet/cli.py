@@ -278,6 +278,7 @@ def cmd_proxy(args: argparse.Namespace) -> None:
         token=token, max_atoms=int(round(args.max_coins * ATOMS_PER_COIN)),
         budget_atoms=int(round(args.budget_coins * ATOMS_PER_COIN)) if args.budget_coins else None,
         model=args.model, max_tokens_cap=args.max_tokens_cap, seal=args.seal, pick_miner=args.pick_miner,
+        embed_model=args.embed_model, embed_tokens_per_char=args.embed_tokens_per_char,
         save_dir=Path(args.save_dir) if args.save_dir else None, accept_terms=accept,
     )
     port = args.port or DEFAULT_PORT
@@ -346,6 +347,19 @@ def cmd_authorize_miner(args: argparse.Namespace) -> None:
     pub, sig = sign_with(store.keypair(args.label), miner_auth_message(args.node_key, acct.address))
     print(f"MINER_ADDRESS={acct.address}")
     print(f"MINER_AUTH={pub}:{sig}")
+
+
+def cmd_authorize_sealer(args: argparse.Namespace) -> None:
+    """Let a sealing node's key seal blocks for this address
+    (docs/pouw.md "Who seals"), so the node never holds this address's key.
+    Prints an entry for the node's SEALER_AUTH (comma-separate several)."""
+    from proto.signing import sealer_auth_message, sign_with
+
+    store = _store(args.wallet)
+    acct = store.get(label=args.label)
+    pub, sig = sign_with(store.keypair(args.label), sealer_auth_message(args.sealer_key, acct.address))
+    print(f"# seals for {acct.address}")
+    print(f"SEALER_AUTH={pub}:{sig}")
 
 
 def cmd_history(args: argparse.Namespace) -> None:
@@ -488,6 +502,12 @@ def main(argv: list[str] | None = None) -> None:
                          "(default pouw-auto: the largest within --max-coins)")
     p_proxy.add_argument("--max-tokens-cap", type=int, default=1024, dest="max_tokens_cap",
                          help="Most tokens one answer may have (default 1024)")
+    p_proxy.add_argument("--embed-model", dest="embed_model",
+                         help="Embedding model for /v1/embeddings requests naming one the network doesn't "
+                         "serve (default: the gateway's default embedding model)")
+    p_proxy.add_argument("--embed-tokens-per-char", type=float, default=0.5, dest="embed_tokens_per_char",
+                         help="Input tokens paid for per character of an embedding request (default 0.5; "
+                         "the miner refuses input longer than what was paid for)")
     p_proxy.add_argument("--seal", action="store_true", help="Encrypt each prompt for the chosen miner")
     p_proxy.add_argument("--pick-miner", action="store_true", dest="pick_miner",
                          help="Let this wallet, not the gateway, choose the miner")
@@ -522,6 +542,13 @@ def main(argv: list[str] | None = None) -> None:
     p_auth.add_argument("--node-key", required=True, dest="node_key",
                         help="The miner's node key (3,904 hex; it is in the miner's node.json as node_id)")
     p_auth.set_defaults(func=cmd_authorize_miner)
+
+    p_seal = sub.add_parser("authorize-sealer", help="Authorise a sealing node's key to seal blocks for this address")
+    _add_wallet_path(p_seal)
+    p_seal.add_argument("--label", default="default")
+    p_seal.add_argument("--sealer-key", required=True, dest="sealer_key",
+                        help="The sealing node's public key (3,968 hex; the node prints it at start)")
+    p_seal.set_defaults(func=cmd_authorize_sealer)
 
     p_hist = sub.add_parser("history", help="Show transfer history")
     _add_wallet_path(p_hist)

@@ -66,6 +66,10 @@ class ModelInfo(BaseModel):
     # Work units per output token: a bigger model's token costs
     # and earns more. Rule: round(sqrt(total parameters in billions)), min 1.
     work_weight: int = Field(default=1, ge=1)
+    # What jobs it serves: "text" (chat) or "embed" (embeddings, docs/BUILDERS.md).
+    job_kind: str = "text"
+    # How it writes tool calls ("hermes", "harmony"); None: it can't take tools.
+    tool_format: str | None = None
 
 
 class ModelOffer(BaseModel):

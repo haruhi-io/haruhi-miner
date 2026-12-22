@@ -97,14 +97,15 @@ def _detect_ram_gb() -> float:
 def served_model_ids(model_id: str, model_path: str | None, backend: str) -> list[str]:
     """Every model id this miner may answer for. Used for its ad and to refuse other jobs.
 
-    A mock backend serves only `pouw-mock`, whatever it is named, so a test
-    miner can never be matched to a paid model.
+    A mock backend serves only `pouw-mock` (or `pouw-mock-embed`), whatever
+    it is named, so a test miner can never be matched to a paid model.
 
     A real model also answers to `sha256:<file hash>`, its catalog-free name:
     that is how a payer asks for weights the gateway's catalog doesn't list.
     """
     if backend == "mock":
-        return ["pouw-mock"]
+        # The embedding mock keeps its own name, so it is only ever matched to embedding jobs.
+        return ["pouw-mock-embed"] if model_id == "pouw-mock-embed" else ["pouw-mock"]
     ids = [model_id]
     extra = os.getenv("EXTRA_MODEL_IDS", "")
     ids.extend([x.strip() for x in extra.split(",") if x.strip()])

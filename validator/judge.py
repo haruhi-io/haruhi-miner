@@ -20,18 +20,32 @@ passes (it used to fail when fewer than 15% of its words were new).
 Known limits: a short, on-topic non-answer ("Sure, here it is.") passes, and
 so does a verbatim copy of under 60% of a long prompt. Only re-running the
 job catches those.
+
+Structured answers (docs/BUILDERS.md) are checked for their shape instead:
+a JSON-mode answer must be one JSON object matching the job's schema; a
+tool call must name a declared tool, carry the id its position gives, and
+have arguments matching the tool's schema; an embedding answer must be one
+unit vector per input, and is recomputed when this machine holds the model.
 """
 
 from __future__ import annotations
 
 import hashlib
+import json
 import math
 import os
 import re
 from collections import Counter, OrderedDict
+from typing import Any
 
+from proto.chat import (
+    ChatError, decode_embeddings, parse_chat, parse_embed, read_tool_output, schema_errors, tool_call_id,
+)
+from proto.chat import cosine as emb_cosine
 from proto.schemas import Attestation, InferenceJob, JobResult, ValidatorVote, job_accepted
 
+# A recomputed embedding must be at least this close to the miner's (docs/BUILDERS.md).
+EMBED_MIN_COSINE = float(os.getenv("EMBED_MIN_COSINE", "0.99"))
 _WORD = re.compile(r"\w+", re.UNICODE)
 _ROLE = re.compile(r"^\s*(system|user|assistant)\s*:\s*", re.IGNORECASE | re.MULTILINE)
 # Too common to show that an answer is on topic.
@@ -68,8 +82,11 @@ def _coverage(prompt_words: list[str], words: list[str], n: int = 3) -> float:
 
 
 def _user_text(prompt: str) -> str:
-    """The prompt without the gateway's "role:" line prefixes."""
-    return _ROLE.sub("", prompt)
+    """The text of a job's messages (proto/chat.py), for the word checks."""
+    try:
+        return parse_chat(prompt).text()
+    except ChatError:
+        return prompt
 
 
 def _embed(text: str, dim: int = 64) -> list[float]:
@@ -110,9 +127,11 @@ class JudgeValidator:
         memory: int = 5000,
         keypair=None,  # haruhi_wallet.keys.Keypair: sign votes as that address
         checker=None,  # MinerWorker.spot_check: recompute logits with this machine's model
+        embedder=None,  # (model_id, inputs) -> vectors | None: recompute embeddings (docs/BUILDERS.md)
     ) -> None:
         self.keypair = keypair
         self.checker = checker
+        self.embedder = embedder
         if keypair is not None:
             from proto.signing import validator_address
 
@@ -261,8 +280,93 @@ class JudgeValidator:
                 job = self._open(job, result)
             except (KeyError, ValueError, RuntimeError) as exc:
                 raise _Unsound(f"can't read the sealed prompt: {exc}") from exc
-
+        if job.job_kind == "embed":
+            return self._judge_embed(job, result)
+        try:
+            cp = parse_chat(job.prompt)
+        except ChatError as exc:
+            return self._vote(job, False, 0.0, f"the prompt is not a valid chat request: {exc}")
         text = result.output_text.strip()
+        if cp.uses_tools:
+            parsed = read_tool_output(result.output_text)
+            if parsed is None:
+                return self._vote(job, False, 0.0, "a tool job's answer must be its tool-format JSON")
+            content, calls = parsed
+            if calls:
+                return self._judge_calls(job, cp, calls)
+            text = content.strip()
+        if cp.json_mode:
+            return self._judge_json(job, cp, text)
+        return self._judge_text(job, text, cp.text())
+
+    def _judge_calls(self, job: InferenceJob, cp: Any, calls: list[Any]) -> ValidatorVote:
+        tools = {t["function"]["name"]: t["function"] for t in cp.tools}
+        for i, c in enumerate(calls):
+            if not isinstance(c, dict) or set(c) != {"id", "name", "arguments"}:
+                return self._vote(job, False, 0.0, f"tool call {i} is malformed")
+            if c["id"] != tool_call_id(job.prompt, i):
+                return self._vote(job, False, 0.0, f"tool call {i} doesn't have the id its position gives")
+            fn = tools.get(c["name"])
+            if fn is None:
+                return self._vote(job, False, 0.0, f"tool call {i} names {c['name']!r}, which isn't a declared tool")
+            try:
+                args = json.loads(c["arguments"])
+            except (TypeError, ValueError):
+                args = None
+            if not isinstance(args, dict):
+                return self._vote(job, False, 0.0, f"tool call {i}'s arguments aren't a JSON object")
+            errs = schema_errors(args, fn.get("parameters"))
+            if errs:
+                return self._vote(job, False, 0.2, f"tool call {i}'s arguments don't match its schema: {errs[0]}")
+        return self._vote(job, True, 1.0, "ok: tool calls")
+
+    def _judge_json(self, job: InferenceJob, cp: Any, text: str) -> ValidatorVote:
+        try:
+            value = json.loads(text)
+        except ValueError:
+            return self._vote(job, False, 0.0, "JSON mode: the answer is not valid JSON")
+        if not isinstance(value, dict):
+            return self._vote(job, False, 0.0, "JSON mode: the answer is not one JSON object")
+        errs = schema_errors(value, cp.schema)
+        if errs:
+            return self._vote(job, False, 0.2, f"JSON mode: the answer doesn't match the schema: {errs[0]}")
+        words = _tokenize(text)
+        if len(words) >= 30 and _repetition(words) > 0.5:
+            return self._vote(job, False, 0.4, "repetitive (looping) text")
+        return self._vote(job, True, 1.0, "ok: JSON")
+
+    def _judge_embed(self, job: InferenceJob, result: JobResult) -> ValidatorVote:
+        try:
+            inputs = parse_embed(job.prompt)
+            vectors = decode_embeddings(result.output_text)
+        except ChatError as exc:
+            return self._vote(job, False, 0.0, f"embedding job: {exc}")
+        if len(vectors) != len(inputs):
+            return self._vote(job, False, 0.0, f"{len(vectors)} vectors for {len(inputs)} inputs")
+        dims = {len(v) for v in vectors}
+        if len(dims) != 1 or not 1 <= dims.pop() <= 8192:
+            return self._vote(job, False, 0.0, "the vectors must all have one length, 1 to 8192")
+        for v in vectors:
+            if abs(math.sqrt(sum(x * x for x in v)) - 1.0) > 0.01:
+                return self._vote(job, False, 0.0, "the vectors must be unit length")
+        seen: dict[str, list[float]] = {}
+        for text, v in zip(inputs, vectors):
+            if text in seen and emb_cosine(seen[text], v) < 0.9999:
+                return self._vote(job, False, 0.0, "the same input got different vectors")
+            seen.setdefault(text, v)
+        if len(seen) > 1 and len({tuple(v) for v in seen.values()}) == 1:
+            return self._vote(job, False, 0.0, "different inputs got the same vector")
+        if result.tokens_generated > job.max_tokens:
+            return self._vote(job, False, 0.0, "more input tokens billed than were paid for")
+        mine = self.embedder(job.model_id, inputs) if self.embedder is not None else None
+        if mine is None:
+            return self._vote(job, True, 0.6, "ok: well formed (not recomputed: no copy of the model here)")
+        worst = min(emb_cosine(a, b) for a, b in zip(mine, vectors)) if len(mine) == len(vectors) else -1.0
+        if worst < EMBED_MIN_COSINE:
+            return self._vote(job, False, 0.0, f"recomputed vectors differ (cosine {worst:.4f})")
+        return self._vote(job, True, 1.0, f"ok: recomputed (cosine {worst:.4f})")
+
+    def _judge_text(self, job: InferenceJob, text: str, prompt: str) -> ValidatorVote:
         words = _tokenize(text)
         if not words:
             return self._vote(job, False, 0.0, "empty answer")
@@ -270,7 +374,6 @@ class JudgeValidator:
         if len(visible) >= 3 and len(set(visible)) <= 2:
             return self._vote(job, False, 0.0, "character garbage")
 
-        prompt = _user_text(job.prompt)
         p_words = _tokenize(prompt)
         p_set = set(p_words)
         sim = cosine(_embed(prompt), _embed(text))

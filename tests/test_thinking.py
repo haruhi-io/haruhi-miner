@@ -96,6 +96,11 @@ class HarmonyTests(unittest.TestCase):
         # Budget ran out while still reasoning: no answer at all, never the analysis.
         self.assertEqual(harmony_final("<|channel|>analysis<|message|>Thinking about"), "")
         self.assertEqual(harmony_final("Plain answer."), "Plain answer.")
+        # A structured answer names its format in the header (seen from gpt-oss-120b in JSON mode).
+        raw = ('<|channel|>analysis<|message|>Need JSON.<|end|><|start|>assistant<|channel|>final '
+               '<|constrain|>commentary<|message|>{"answer": ["Red", "Green", "Blue"]}')
+        self.assertEqual(harmony_final(raw), '{"answer": ["Red", "Green", "Blue"]}')
+        self.assertEqual(harmony_final("<|channel|>final <|constrain|>json<|message|>{}<|return|>"), "{}")
 
     def test_registry_pin(self) -> None:
         m = registry_flags("gpt-oss-120b")

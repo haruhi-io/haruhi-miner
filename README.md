@@ -128,7 +128,7 @@ Sends are signed with the same key as the Ask box: if the Ask box can pay, the S
 
 ## Use Haruhi from your own code and apps
 
-Anything that talks to the OpenAI API (the `openai` libraries, chat apps, editor plugins, agent frameworks) can use the Haruhi network through a small endpoint on your own computer. It pays for each request from your wallet: there is no account, no API key from anyone, and nobody holds coins for you.
+Anything that talks to the OpenAI API (the `openai` libraries, chat apps, editor plugins) can use the Haruhi network through a small endpoint on your own computer. It pays for each request from your wallet: there is no account, no API key from anyone, and nobody holds coins for you.
 
 Start it next to your miner, with the same volume (your wallet stays there):
 
@@ -200,7 +200,11 @@ Each request is checked the same way as on the Ask page: the price, the job and 
 
 **Keep it private.** Leave the `-p 127.0.0.1:…` part as it is: the proxy spends your coins. It also needs its key, and it refuses requests from web pages, so a site you visit can't use it.
 
-**What it doesn't do yet.** Answers don't stream token by token: with `stream: true` the whole answer arrives as one piece, which streaming clients accept. There are no tool or function calls, images, or embeddings. Requests are answered one at a time, because the chain runs one job per paying address; a question from the Ask page at the same moment waits its turn or is refused.
+**Tools, JSON and embeddings.** `tools` work the OpenAI way: the answer carries `tool_calls`, and validators check that each call names one of your tools and matches its parameter schema (`tool_choice` may be `auto` or `none`). A tool answer arrives in one piece, even with `stream: true`. `response_format: {"type": "json_object"}` makes the miner's sampler write only valid JSON; with `json_schema`, validators also reject answers that don't match the schema. `POST /v1/embeddings` with `model: "nomic-embed-text-v1.5"` returns unit-length vectors (`--embed-model` changes the default).
+
+**What it doesn't do yet.** No images, no `n` above 1, and no forcing one particular tool. Requests are answered one at a time, because the chain runs one job per paying address; a question from the Ask page at the same moment waits its turn or is refused.
+
+**No coins yet?** On the test network, the [faucet](https://haruhi.io/faucet) sends a few test coins to any `testhrh1…` address once a day.
 
 Without Docker, with this repository installed (see *Without Docker*), it is `python -m wallet proxy --label <your label> --max-coins 5`. To skip the endpoint and pay from Python directly, use `pay_and_run` in `wallet/selfpay.py`; `python -m wallet pay "question"` does the same from the command line.
 

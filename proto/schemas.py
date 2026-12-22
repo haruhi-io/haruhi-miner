@@ -13,8 +13,8 @@ from pydantic import BaseModel, Field
 
 # The only job kinds a node accepts in a block. A constant, not an
 # environment setting: adding a kind is a code release that node operators
-# choose to run.
-ACCEPTED_JOB_KINDS = frozenset({"text"})
+# choose to run. "embed": embeddings (docs/BUILDERS.md).
+ACCEPTED_JOB_KINDS = frozenset({"text", "embed"})
 DEFAULT_JOB_KIND = "text"
 
 
@@ -56,8 +56,20 @@ def job_accepted(kind: object, params: object = None) -> bool:
         canon = canonical_job_params(params)
     except (TypeError, ValueError):
         return False
-    # Text jobs carry no image and no other kind parameters.
-    return kind == "text" and canon == {}
+    # Text and embedding jobs carry no image and no other kind parameters.
+    return kind in ("text", "embed") and canon == {}
+
+
+def billable_units(job_kind: str, tokens: int, work_weight: int) -> int:
+    """Work units of a job: tokens (output tokens for text, input tokens for
+    embeddings) at the model's weight. Embedding a token costs a fraction of
+    generating one, so embeddings count one unit per EMBED_TOKENS_PER_UNIT."""
+    from proto.chat import embed_units
+
+    weight = max(1, int(work_weight))
+    if job_kind == "embed":
+        return embed_units(tokens) * weight
+    return max(1, int(tokens)) * weight
 
 
 class JobStatus(str, Enum):
@@ -69,13 +81,21 @@ class JobStatus(str, Enum):
 
 
 class ChatMessage(BaseModel):
-    role: str = Field(description="`system`, `user` or `assistant`.")
-    content: str = Field(description="The message text.")
+    role: str = Field(description="`system`, `user`, `assistant` or `tool`.")
+    content: str | None = Field(default=None, description="The message text.")
+    tool_calls: list[dict[str, Any]] | None = Field(
+        default=None, description="Assistant messages: the tool calls it made (OpenAI format).")
+    tool_call_id: str | None = Field(default=None, description="Tool messages: the call this answers.")
+    name: str | None = Field(default=None, description="Tool messages: the function's name (optional).")
 
 
-def prompt_from_messages(messages: list[ChatMessage]) -> str:
-    """The prompt a job commits to. Self-pay wallets rebuild it to check what they sign."""
-    return "\n".join(f"{m.role}: {m.content}" for m in messages)
+def prompt_from_messages(messages: list[Any], tools: Any = None, tool_choice: Any = None,
+                         response_format: Any = None) -> str:
+    """The prompt a chat job commits to (proto/chat.py): canonical JSON of the
+    messages and options. Self-pay wallets rebuild it to check what they sign."""
+    from proto.chat import chat_prompt
+
+    return chat_prompt(messages, tools, tool_choice, response_format)
 
 
 _CHAT_EXAMPLE = {
@@ -101,7 +121,15 @@ class ChatCompletionRequest(BaseModel):
     max_tokens: int = Field(
         default=256, ge=1, le=4096, description="Most output tokens to generate. The price is for this many."
     )
-    stream: bool = Field(default=False, description="Not supported yet; answers come back whole.")
+    stream: bool = Field(default=False, description="Unused here: `/run` takes `stream`.")
+    tools: list[dict[str, Any]] | None = Field(
+        default=None, description="OpenAI function tools the model may call. Only models with a `tool_format` "
+        "in `GET /v1/models` take them.")
+    tool_choice: Any = Field(default=None, description="`auto` (default with tools) or `none`.")
+    response_format: dict[str, Any] | None = Field(
+        default=None, description="`{\"type\": \"json_object\"}` or `{\"type\": \"json_schema\", "
+        "\"json_schema\": {\"name\", \"schema\"}}`: the answer is one JSON object, and validators reject one "
+        "that doesn't parse or match the schema.")
     # Capacity market: user budget (optional). Matcher picks cheapest sufficient miner.
     max_price_atoms: int | None = Field(
         default=None, description="Budget in atoms (1 HRH = 100,000,000 atoms). Refused with 402 if the job costs more."
@@ -158,6 +186,10 @@ class InferenceJob(BaseModel):
     # leaves of `reveal_job_id` at `reveal_positions` (in the result's metrics).
     reveal_job_id: str = ""
     reveal_positions: list[int] = Field(default_factory=list)
+    # The asker reads the answer as it is written: the miner posts it to
+    # /v1/miner/chunk while generating (docs/latency.md). Not part of the
+    # commitment; older miners ignore it and answer whole.
+    stream: bool = False
 
     def commitment(self) -> str:
         """Hash of the job. With a seed block: hash(inner commitment, seed

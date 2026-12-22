@@ -39,7 +39,12 @@ class PouwBlockValidator:
         self,
         block: BlockTemplate,
         attestation: Attestation | None,
+        record: bool = True,
     ) -> ValidationResult:
+        """`record`: add the job id to `seen_job_ids` when valid. A node
+        checking a job for its pool passes False: that set must hold only jobs
+        already in a block, or a peer's block carrying a job this node also
+        has waiting looks like a replay and the node stops following."""
         errors: list[str] = []
         if block.height < self.activation_height:
             return ValidationResult(valid=True, errors=[])
@@ -76,7 +81,7 @@ class PouwBlockValidator:
                 errors.append(f"unknown validators in commitment: {sorted(missing)}")
 
         valid = not errors
-        if valid:
+        if valid and record:
             self.seen_job_ids.add(c.job_id)
         return ValidationResult(valid=valid, errors=errors)
 

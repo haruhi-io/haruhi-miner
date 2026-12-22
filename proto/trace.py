@@ -50,6 +50,13 @@ from typing import Any, Sequence
 
 TOP_K = 40
 MIN_P = 0.05
+# Constrained jobs (JSON mode, docs/BUILDERS.md "Phase 2"): before taking the
+# top TOP_K, a token the job's grammar forbids has this subtracted from its
+# logit. It is then always below the min-p cut (and below every allowed token
+# at temperature 0), so the sampling rule can never pick it, and a leaf still
+# lists TOP_K finite candidates. A checker applies the same grammar to the
+# same prefix and compares like with like.
+MASK_PENALTY = 10_000.0
 _LN_MIN_P = math.log(MIN_P)
 # Largest logit difference between two honest machines running the same GGUF
 # that still counts as a match. Measured with scripts/logit_drift.py; see

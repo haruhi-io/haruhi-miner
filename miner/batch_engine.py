@@ -34,15 +34,76 @@ import queue
 import random
 import threading
 from dataclasses import dataclass, field
+from typing import Callable
 
 import llama_cpp as L
 import numpy as np
 
-from proto.trace import TOP_K, Trace, pick_token
+from proto.trace import MASK_PENALTY, TOP_K, Trace, pick_token
 
 
 class EngineClosed(RuntimeError):
     pass
+
+
+class GrammarError(ValueError):
+    """A token sequence the grammar doesn't allow (or a grammar that won't parse)."""
+
+
+_TOKEN_DATA = np.dtype([("id", np.int32), ("logit", np.float32), ("p", np.float32)])
+
+
+class GrammarMask:
+    """Which tokens a GBNF grammar allows next, as it follows a sequence
+    (docs/BUILDERS.md "Phase 2"). Uses only the vocabulary, so a checker can
+    run one on any thread."""
+
+    def __init__(self, vocab, n_vocab: int, grammar: str) -> None:
+        self.smpl = L.llama_sampler_init_grammar(vocab, grammar.encode("utf-8"), b"root")
+        if not self.smpl:
+            raise GrammarError("the grammar doesn't parse")
+        self.n = int(n_vocab)
+        self._data = (L.llama_token_data * self.n)()
+        self._np = np.frombuffer(self._data, dtype=_TOKEN_DATA)
+        self._ids = np.arange(self.n, dtype=np.int32)
+        self._arr = L.llama_token_data_array(data=self._data, size=self.n, selected=-1, sorted=False)
+
+    def _apply(self, ids: np.ndarray) -> np.ndarray:
+        k = len(ids)
+        self._np["id"][:k] = ids
+        self._np["logit"][:k] = 0.0
+        self._np["p"][:k] = 0.0
+        self._arr.size, self._arr.selected, self._arr.sorted = k, -1, False
+        L.llama_sampler_apply(self.smpl, ctypes.byref(self._arr))
+        return np.isfinite(self._np["logit"][:k])
+
+    def allowed(self) -> np.ndarray:
+        """A boolean per token id: may it come next?"""
+        ok = self._apply(self._ids)
+        out = np.zeros(self.n, dtype=bool)
+        out[self._np["id"][: self.n]] = ok
+        return out
+
+    def allows(self, token: int) -> bool:
+        return bool(self._apply(np.array([int(token)], dtype=np.int32))[0])
+
+    def accept(self, token: int) -> None:
+        """Follow `token`. GrammarError if it isn't allowed (llama.cpp would abort)."""
+        if not self.allows(token):
+            raise GrammarError(f"token {token} breaks the grammar")
+        L.llama_sampler_accept(self.smpl, int(token))
+
+    def close(self) -> None:
+        if self.smpl:
+            L.llama_sampler_free(self.smpl)
+            self.smpl = None
+
+
+def penalize(logits: np.ndarray, allowed: np.ndarray) -> np.ndarray:
+    """`logits` (float32) with MASK_PENALTY taken off every forbidden token."""
+    out = np.array(logits, dtype=np.float32, copy=True)
+    out[~allowed] -= np.float32(MASK_PENALTY)
+    return out
 
 
 @dataclass
@@ -68,6 +129,9 @@ class _Req:
     capture_at: set = field(default_factory=set)  # probe: also keep the logits at these positions
     captured: dict = field(default_factory=dict)
     logits: object = None
+    on_text: Callable[[str], None] | None = None  # called with the text so far after each token
+    grammar: str = ""  # GBNF the answer must follow (JSON mode), "" for none
+    mask: GrammarMask | None = None  # traced + grammar: engine-side state
 
 
 class BatchEngine:
@@ -134,9 +198,14 @@ class BatchEngine:
         seed: int | None = None,
         job_seed: int | None = None,
         timeout: float | None = None,
+        on_text: Callable[[str], None] | None = None,
+        grammar: str = "",
     ) -> _Req:
         """Like submit(), returning the finished request: `.text`, `.out`
-        (token ids) and, with `job_seed`, `.trace`."""
+        (token ids) and, with `job_seed`, `.trace`. `on_text(text_so_far)` is
+        called from the engine thread after each token: keep it quick.
+        `grammar`: GBNF the answer must follow; with `job_seed` it is applied
+        by MASK_PENALTY (proto/trace.py), so the trace can still be checked."""
         req = _Req(
             tokens=list(tokens),
             max_tokens=max(1, int(max_tokens)),
@@ -145,8 +214,26 @@ class BatchEngine:
             seed=random.getrandbits(32) if seed is None else seed,
             job_seed=job_seed,
             trace=Trace() if job_seed is not None else None,
+            on_text=on_text,
+            grammar=grammar,
         )
         return self._run(req, timeout)
+
+    def grammar_masks(self, grammar: str, generated: list[int], positions: list[int]) -> dict[int, np.ndarray]:
+        """What `grammar` allowed at each of `positions` of `generated`: what a
+        checker needs to penalise its own logits the way the miner had to.
+        GrammarError if a token before the last position breaks the grammar."""
+        g = GrammarMask(self.vocab, self.n_vocab, grammar)
+        try:
+            want, out = set(int(p) for p in positions), {}
+            for i in range(max(want) + 1):
+                if i in want:
+                    out[i] = g.allowed()
+                if i < max(want):
+                    g.accept(generated[i])
+            return out
+        finally:
+            g.close()
 
     def logits_after(self, tokens: list[int], generated: list[int] | None = None,
                      timeout: float | None = None) -> np.ndarray:
@@ -199,6 +286,11 @@ class BatchEngine:
 
     def _make_sampler(self, req: _Req):
         chain = L.llama_sampler_chain_init(L.llama_sampler_chain_default_params())
+        if req.grammar:
+            g = L.llama_sampler_init_grammar(self.vocab, req.grammar.encode("utf-8"), b"root")
+            if not g:
+                raise GrammarError("the grammar doesn't parse")
+            L.llama_sampler_chain_add(chain, g)  # the chain owns it now
         if req.temperature <= 0:
             L.llama_sampler_chain_add(chain, L.llama_sampler_init_greedy())
         else:
@@ -218,8 +310,15 @@ class BatchEngine:
                 return True
             if req is None:
                 return False
+            try:
+                req.sampler = None if (req.probe or req.job_seed is not None) else self._make_sampler(req)
+                if req.grammar and req.job_seed is not None:
+                    req.mask = GrammarMask(self.vocab, self.n_vocab, req.grammar)
+            except GrammarError as exc:
+                req.error = str(exc)
+                req.done.set()
+                continue
             req.seq = self._free.pop(0)
-            req.sampler = None if (req.probe or req.job_seed is not None) else self._make_sampler(req)
             L.llama_memory_seq_rm(self.mem, req.seq, -1, -1)
             self._active.append(req)
             block = False
@@ -250,6 +349,9 @@ class BatchEngine:
         if req.sampler is not None:
             L.llama_sampler_free(req.sampler)
             req.sampler = None
+        if req.mask is not None:
+            req.mask.close()
+            req.mask = None
         L.llama_memory_seq_rm(self.mem, req.seq, -1, -1)
         self._free.append(req.seq)
         self._active.remove(req)
@@ -304,8 +406,17 @@ class BatchEngine:
                         self._finish(r)
                     continue
                 if r.job_seed is not None:
-                    ids, logits = self._top(self._logits(r.logit_idx))
+                    arr = self._logits(r.logit_idx)
+                    if r.mask is not None:
+                        arr = penalize(arr, r.mask.allowed())
+                    ids, logits = self._top(arr)
                     tok = pick_token(ids, logits, r.temperature, r.job_seed, len(r.out))
+                    if r.mask is not None:
+                        try:
+                            r.mask.accept(tok)
+                        except GrammarError:
+                            self._finish(r, "no token the grammar allows is left")
+                            continue
                     if not L.llama_vocab_is_eog(self.vocab, tok):
                         r.trace.add(tok, ids, logits)
                 else:
@@ -321,6 +432,11 @@ class BatchEngine:
                     self._finish(r)
                 elif len(r.out) >= r.max_tokens or len(r.tokens) + len(r.out) >= self.n_ctx_per_seq:
                     self._finish(r)
+                elif r.on_text is not None:
+                    try:
+                        r.on_text(r.text)
+                    except Exception:  # noqa: BLE001 - a listener never stops generation
+                        r.on_text = None
         # drain anything left in the inbox
         while True:
             try:

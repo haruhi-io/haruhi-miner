@@ -75,6 +75,26 @@ def miner_auth_ok(miner_pubkey: str, payout_address: str, payout_pubkey: str, pa
         return False
 
 
+def sealer_auth_message(sealer_pubkey: str, address: str) -> bytes:
+    """Signed by a pool address's key: "this sealer key seals for me"
+    (docs/pouw.md "Who seals"). The sealing node then holds a key with no
+    coins on it, not the address's own."""
+    return _msg("haruhi-sealer-auth-v1", {"sealer_pubkey": sealer_pubkey, "address": address})
+
+
+def sealer_auth_ok(sealer_pubkey: str, address: str, auth_pubkey: str, auth_sig: str) -> bool:
+    try:
+        return (validator_address(auth_pubkey) == address
+                and verify(auth_pubkey, sealer_auth_message(sealer_pubkey, address), auth_sig))
+    except (TypeError, ValueError):
+        return False
+
+
+def seal_message(block_hash: str) -> bytes:
+    """What a sealer signs: the block hash, which covers every field but the signature."""
+    return _msg("haruhi-seal-v1", {"hash": block_hash})
+
+
 def reveal_message(*, job_id: str, trace_root: str, positions: list[int], reveal_hash: str) -> bytes:
     """The miner's signature on what it revealed for a spot check: nobody can
     hand checkers a made-up reveal in its name."""

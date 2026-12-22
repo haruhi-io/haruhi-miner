@@ -124,6 +124,13 @@ class RealEngineTests(unittest.TestCase):
         # Batching: far fewer decode steps than tokens generated.
         self.assertLess(self.eng.steps - before, total * 0.6)
 
+    def test_text_is_reported_as_it_grows(self) -> None:
+        seen: list[str] = []
+        req = self.eng.generate(self.toks("Write a short poem about the sea:"), 24, temperature=0.0,
+                                on_text=seen.append)
+        self.assertGreater(len(seen), 2)
+        self.assertTrue(all(req.text.startswith(s) or s.startswith(req.text) for s in seen))
+
     def test_greedy_alone_is_repeatable(self) -> None:
         a = self.eng.submit(self.toks("The capital of France is"), 12, temperature=0.0)
         b = self.eng.submit(self.toks("The capital of France is"), 12, temperature=0.0)

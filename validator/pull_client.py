@@ -25,10 +25,11 @@ from validator.judge import JudgeValidator
 
 class ValidatorClient:
     def __init__(self, keypair, gateways: list[str], wait_s: float = 25.0, http: Any = None, log=print,
-                 checker=None) -> None:
+                 checker=None, embedder=None) -> None:
         self.keypair = keypair
-        # checker: the miner's own model, to recompute logits in spot checks
-        self.judge = JudgeValidator(keypair=keypair, checker=checker)
+        # checker: the miner's own model, to recompute logits in spot checks;
+        # embedder: its embedding model, to recompute embedding answers
+        self.judge = JudgeValidator(keypair=keypair, checker=checker, embedder=embedder)
         self.address = self.judge.validator_id
         self.gateways = [g.rstrip("/") for g in gateways if g]
         self.wait_s = wait_s

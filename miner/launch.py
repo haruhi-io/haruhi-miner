@@ -254,9 +254,11 @@ def _start_validator(address: str, data_dir: Path, gateways: list[str], stop: th
 
     store = WalletStore(wallet)
     label = next(a.label for a in store.accounts if a.address == address)
-    # Spot checks recompute other miners' logits with this machine's own model.
+    # Spot checks recompute other miners' logits with this machine's own model,
+    # and an embedding miner recomputes embedding answers (docs/BUILDERS.md).
     ValidatorClient(store.keypair(label), gateways,
-                    checker=worker.spot_check if worker is not None else None).start(stop)
+                    checker=worker.spot_check if worker is not None else None,
+                    embedder=worker.embed_vectors if worker is not None else None).start(stop)
 
 
 def _local_wallet_for(address: str, wallet: Path) -> Path | None:
