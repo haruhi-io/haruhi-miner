@@ -39,6 +39,26 @@ Prefer Compose? `docker compose up -d` in this folder does the same.
 
 Then open **http://127.0.0.1:8765/** in a browser on the same computer to see your dashboard. Docker and Compose both publish it to this computer only. More in [Your dashboard](#your-dashboard).
 
+## More than one gateway
+
+A gateway hands out jobs and passes your answers on. Your miner can serve
+several at once: give `GATEWAY_URL` every gateway, comma-separated, and it
+pulls from all of them. If one goes down, the others keep it earning.
+
+```sh
+-e GATEWAY_URL=https://gateway.haruhi.io,https://gateway.example.org
+```
+
+Public gateways today:
+
+| Gateway | Run by |
+|---|---|
+| `https://gateway.haruhi.io` | the Haruhi project |
+
+Run a gateway others can use? Ask in the Discord to be listed here. Every
+gateway sees the prompts of the jobs it hands out, and each sets its own rules,
+so add only ones you trust.
+
 ## On Windows
 
 The miner runs in Docker Desktop on 64-bit Intel or AMD Windows PCs (the image is x64 only, so Arm-based Windows PCs aren't supported).

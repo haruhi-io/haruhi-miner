@@ -970,7 +970,7 @@ async function refresh(){let s;try{s=await (await fetch("/api/status")).json()}c
  $("state").className="big mine"+(stopped?" stop":mining?"":" off");
  $("state").innerHTML='<span class="dot'+(mining?' ok':'')+'"></span>'+(stopped?"Stopped":s.connected?"Mining":"Not connected")+(mining?ICON.pick:"");
  $("minebadge").hidden=!mining;setOnline(!!s.connected);
- $("gateway").textContent=s.gateway;$("miner").textContent=s.miner_id||"–";$("uptime").textContent=dur(s.uptime_s);
+ $("gateway").textContent=(s.gateway||"").split(",").map(function(g){return g.trim()}).filter(Boolean).join(", ");$("miner").textContent=s.miner_id||"–";$("uptime").textContent=dur(s.uptime_s);
  $("err").textContent=stopped?"Stopped from this page: no model loaded, no jobs taken. "+(s.checks_pending?s.checks_pending+" earlier job(s) can still be spot-checked: keep the miner running until this reaches 0, or a missed check costs that job's pay.":"No earlier jobs are waiting on a spot check: you can shut the miner down."):s.connected?"":(s.last_error||"waiting for the gateway…");
  const b=s.balance||{};$("coins").textContent=b.coins!=null?b.coins.toLocaleString(undefined,{maximumFractionDigits:4})+" HRH":"–";
  $("balerr").textContent=b.error||"";$("done").textContent=s.jobs_done;$("failed").textContent=s.jobs_failed;
