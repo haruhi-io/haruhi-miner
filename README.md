@@ -46,7 +46,7 @@ several at once: give `GATEWAY_URL` every gateway, comma-separated, and it
 pulls from all of them. If one goes down, the others keep it earning.
 
 ```sh
--e GATEWAY_URL=https://gateway.haruhi.io,https://gateway.example.org
+-e GATEWAY_URL=https://gateway.haruhi.io,https://gateway2.haruhi.io,https://gateway.example.org
 ```
 
 Public gateways today:
@@ -54,6 +54,7 @@ Public gateways today:
 | Gateway | Run by |
 |---|---|
 | `https://gateway.haruhi.io` | the Haruhi project |
+| `https://gateway2.haruhi.io` | the Haruhi project, on a second machine with its own chain node |
 
 Run a gateway others can use? Ask in the Discord to be listed here. Every
 gateway sees the prompts of the jobs it hands out, and each sets its own rules,
@@ -294,7 +295,7 @@ With Python 3.11 or newer, from this folder:
 ```sh
 pip install -r requirements.txt
 pip install llama-cpp-python --extra-index-url https://abetlen.github.io/llama-cpp-python/whl/cpu
-python -m miner.launch --gateway https://gateway.haruhi.io
+python -m miner.launch --gateway https://gateway.haruhi.io,https://gateway2.haruhi.io
 ```
 
 Keys and the wallet go to `data/miner/`, and the model goes to `models/`. The dashboard is at http://127.0.0.1:8765/.
@@ -316,7 +317,7 @@ The prebuilt Windows `llama-cpp-python` from the index above uses AVX-512 instru
    pip install -r requirements.txt
    set "CMAKE_ARGS=-DGGML_NATIVE=OFF -DGGML_AVX=ON -DGGML_AVX2=ON -DGGML_FMA=ON -DGGML_F16C=ON -DGGML_AVX512=OFF"
    pip install --no-binary llama-cpp-python --no-cache-dir llama-cpp-python
-   python -m miner.launch --gateway https://gateway.haruhi.io
+   python -m miner.launch --gateway https://gateway.haruhi.io,https://gateway2.haruhi.io
    ```
 
    The build takes several minutes. These flags suit any CPU with AVX2 (Intel Haswell or newer, any AMD Ryzen). To check yours, look up its model name, shown under **Settings > System > About**.

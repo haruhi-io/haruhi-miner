@@ -39,7 +39,7 @@ RUN useradd --create-home --uid 1000 haruhi && mkdir -p /data/models && chown -R
 USER haruhi
 ENV PYTHONPATH=/app \
     PYTHONUNBUFFERED=1 \
-    GATEWAY_URL=https://gateway.haruhi.io \
+    GATEWAY_URL=https://gateway.haruhi.io,https://gateway2.haruhi.io \
     DATA_DIR=/data \
     MODELS_DIR=/data/models \
     HF_HOME=/data/hf \

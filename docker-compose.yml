@@ -11,7 +11,7 @@ services:
     image: ghcr.io/haruhi-io/haruhi-miner:testnet
     restart: unless-stopped
     environment:
-      GATEWAY_URL: ${GATEWAY_URL:-https://gateway.haruhi.io}
+      GATEWAY_URL: ${GATEWAY_URL:-https://gateway.haruhi.io,https://gateway2.haruhi.io}
       MINER_ADDRESS: ${MINER_ADDRESS:-}
       # With your own MINER_ADDRESS: its key must authorise this miner's node key
       # (`python -m wallet authorize-miner --node-key <printed at start>` where the key is).
