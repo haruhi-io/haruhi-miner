@@ -708,7 +708,7 @@ class MinerWorker:
         own model. (True, "ok") = all match; (False, why) = one doesn't;
         (None, why) = can't tell (this machine doesn't hold the model).
         `job` must carry the readable prompt."""
-        from proto.trace import check_reveal, compare_logits, toy_logits
+        from proto.trace import check_reveal, compare_logits, model_tolerances, toy_logits
 
         positions = [int(p) for p in positions]
         bad = check_reveal(reveal, trace_root, trace_len, positions, job.temperature, job.sample_seed)
@@ -748,8 +748,9 @@ class MinerWorker:
                 except GrammarError as exc:
                     return False, f"the committed tokens break the job's JSON grammar: {exc}"
                 mine = {p: penalize(mine[p], masks[p]) for p in positions}
+        tol, mean_tol = model_tolerances(registry_flags(job.model_id))
         for leaf in reveal["leaves"]:
-            diff = compare_logits(leaf["ids"], leaf["logits"], mine[int(leaf["position"])])
+            diff = compare_logits(leaf["ids"], leaf["logits"], mine[int(leaf["position"])], tol, mean_tol)
             if diff:
                 return False, f"position {leaf['position']}: {diff}"
         return True, "ok"

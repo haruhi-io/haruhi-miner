@@ -25,7 +25,7 @@ rule (`check_reveal`, no model needed), and slashes a miner that stays silent. A
 prompt and the tokens before that position, gets its own logits, and
 compares (`compare_logits`): the revealed numbers must match its own within
 the tolerances (largest difference LOGIT_TOLERANCE, mean difference
-LOGIT_MEAN_TOLERANCE), and no token the checker rates clearly above the
+LOGIT_MEAN_TOLERANCE, or the model's own in its registry entry), and no token the checker rates clearly above the
 revealed cut-off may be missing from the candidates.
 
 Where honest runs differ (measured, scripts/logit_drift.py): replaying the
@@ -63,6 +63,20 @@ _LN_MIN_P = math.log(MIN_P)
 # docs/spot-checks.md for the numbers behind the default.
 LOGIT_TOLERANCE = float(os.getenv("LOGIT_TOLERANCE", "1.5"))
 LOGIT_MEAN_TOLERANCE = float(os.getenv("LOGIT_MEAN_TOLERANCE", "0.4"))
+
+
+def model_tolerances(entry: dict) -> tuple[float, float]:
+    """(largest, mean) logit tolerance for a model's registry entry: its own
+    `logit_tolerance` / `logit_mean_tolerance` where set (honest batched drift
+    differs per model, docs/spot-checks.md), else the global ones."""
+    def pick(key: str, default: float) -> float:
+        try:
+            v = float(entry.get(key, default))
+        except (TypeError, ValueError):
+            return default
+        return v if v > 0 and v == v and v != float("inf") else default
+
+    return pick("logit_tolerance", LOGIT_TOLERANCE), pick("logit_mean_tolerance", LOGIT_MEAN_TOLERANCE)
 
 
 def _h(text: str) -> str:

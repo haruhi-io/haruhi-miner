@@ -32,7 +32,9 @@
         "repo": "TheBloke/TinyLlama-1.1B-Chat-v1.0-GGUF",
         "file": "tinyllama-1.1b-chat-v1.0.Q4_K_M.gguf",
         "size_bytes": 668788096
-      }
+      },
+      "logit_tolerance": 1.5,
+      "logit_mean_tolerance": 0.4
     },
     {
       "model_id": "pouw-cpu-8b",
@@ -58,7 +60,9 @@
         "replicas": 3,
         "manifest_root": null
       },
-      "tool_format": "hermes"
+      "tool_format": "hermes",
+      "logit_tolerance": 3.0,
+      "logit_mean_tolerance": 1.0
     },
     {
       "model_id": "pouw-cpu-13b",

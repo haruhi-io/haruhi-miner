@@ -29,6 +29,8 @@ class FakeBalanceHTTP:
             if self.summary is None:
                 raise ConnectionError("tracker down")
             return SimpleNamespace(raise_for_status=lambda: None, json=lambda: self.summary)
+        if "/bond/" in url:  # the deposit card's lookup, not the balance
+            return SimpleNamespace(raise_for_status=lambda: None, json=lambda: {})
         self.calls += 1
         if self.fail:
             raise ConnectionError("down")
@@ -364,3 +366,82 @@ class LaunchModelTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class FakeChainHTTP:
+    """Balance, deposit, nonce and /bond/send of a chain node, for the deposit card."""
+
+    def __init__(self, atoms: int, bonded: int = 0, refuse: str = "") -> None:
+        self.atoms, self.bonded, self.refuse, self.sent = atoms, bonded, refuse, []
+
+    def get(self, url: str, headers: dict | None = None):
+        if "/bond/" in url:
+            body = {"bonded_atoms": self.bonded, "unbonding": [], "min_bond_atoms": 10_000_000_000,
+                    "bond_required": True, "can_validate": self.bonded >= 10_000_000_000,
+                    "unbond_delay_blocks": 10080}
+        elif "/wallet/nonce/" in url:
+            body = {"next_nonce": 7}
+        else:
+            body = {"atoms": self.atoms}
+        return SimpleNamespace(raise_for_status=lambda: None, json=lambda: body)
+
+    def post(self, url: str, json: dict):
+        self.sent.append((url, json))
+        if self.refuse:
+            return SimpleNamespace(status_code=400, json=lambda: {"detail": self.refuse}, text=self.refuse)
+        return SimpleNamespace(status_code=200, json=lambda: {"accepted": True}, text="")
+
+
+class DepositTests(unittest.TestCase):
+    setUp_server = ServerTests.setUp
+    tearDown = ServerTests.tearDown
+    req = ServerTests.req
+
+    def setUp(self) -> None:
+        self.setUp_server()
+        self.state.http = self.http = FakeChainHTTP(atoms=150 * 100_000_000)
+
+    def test_status_shows_the_deposit_and_judging(self) -> None:
+        s = json.loads(self.req("GET", "/api/status")[1])
+        self.assertEqual(s["deposit"]["min_coins"], 100.0)
+        self.assertTrue(s["deposit"]["required"])
+        self.assertFalse(s["deposit"]["can_validate"])
+        self.assertTrue(s["judging"])
+        with mock.patch.dict(os.environ, {"VALIDATE": "0"}):
+            self.assertFalse(json.loads(self.req("GET", "/api/status")[1])["judging"])
+        page = self.req("GET", "/")[1]
+        self.assertIn(b'id="bondcard"', page)
+
+    def test_a_bond_is_signed_by_the_payout_key(self) -> None:
+        from wallet.bond import BondTx, verify_bond
+
+        code, raw = self.req("POST", "/api/bond", {"kind": "bond", "coins": 100})
+        self.assertEqual(code, 200, raw)
+        url, tx = self.http.sent[-1]
+        self.assertTrue(url.endswith("/chain/bond/send"))
+        self.assertEqual((tx["kind"], tx["atoms"], tx["nonce"], tx["from_address"]),
+                         ("bond", 100 * 100_000_000, 7, self.addr))
+        self.assertTrue(verify_bond(BondTx.model_validate(tx)).ok)
+
+    def test_refusals_are_explained(self) -> None:
+        cases = [({"kind": "bond", "coins": 200}, "holds 150"),
+                 ({"kind": "unbond", "coins": 1}, "deposit is 0"),
+                 ({"kind": "bond", "coins": 0}, "more than 0"),
+                 ({"kind": "bond", "coins": "x"}, "amount"),
+                 ({"kind": "steal", "coins": 1}, "bond or unbond")]
+        for body, why in cases:
+            code, raw = self.req("POST", "/api/bond", body)
+            self.assertEqual(code, 400, body)
+            self.assertIn(why, json.loads(raw)["error"], body)
+        self.assertEqual(self.http.sent, [])
+        self.http.refuse = "nonce already used"
+        code, raw = self.req("POST", "/api/bond", {"kind": "bond", "coins": 100})
+        self.assertEqual(code, 400)
+        self.assertIn("nonce already used", json.loads(raw)["error"])
+
+    def test_without_the_payout_key_there_is_no_deposit(self) -> None:
+        self.state.payout_address = "testhrh1someoneelse"
+        code, raw = self.req("POST", "/api/bond", {"kind": "bond", "coins": 100})
+        self.assertEqual(code, 400)
+        self.assertIn("payout key is not on this machine", json.loads(raw)["error"])
+        self.assertFalse(json.loads(self.req("GET", "/api/status")[1])["judging"])

@@ -283,6 +283,9 @@ def reveal_wallet_folder(path: Path) -> None:
     subprocess.Popen(["xdg-open", str(folder)])
 
 
+BOND_FEE_ATOMS = 1000  # the chain's MIN_TX_FEE_ATOMS
+
+
 class MinerState:
     """What the page shows, read live from the running miner."""
 
@@ -313,6 +316,8 @@ class MinerState:
         self.http = http or httpx.Client(timeout=10.0)
         self._balance: dict[str, Any] = {}
         self._balance_at = 0.0
+        self._deposit: dict[str, Any] = {}
+        self._deposit_at = 0.0
         self._lock = threading.Lock()
         self.ask: Any = None  # miner.ask.AskService, set by the launcher when the Ask page is on
 
@@ -331,6 +336,86 @@ class MinerState:
         with self._lock:
             self._balance, self._balance_at = result, time.time()
         return result
+
+    def judging(self) -> bool:
+        """Whether this miner judges others' work: on unless VALIDATE=0, and
+        only with the payout key on this machine (launcher's _start_validator)."""
+        off = os.getenv("VALIDATE", "1").strip().lower() in ("0", "false", "no", "off")
+        return not off and self._payout_keypair() is not None
+
+    def _payout_keypair(self):
+        store = self._store()
+        if store is None:
+            return None
+        label = next((a.label for a in store.accounts if a.address == self.payout_address), None)
+        return store.keypair(label) if label is not None else None
+
+    def deposit(self) -> dict[str, Any]:
+        """The payout address's validator deposit from the chain, cached for 30 s
+        (docs/validators.md): judging needs it once the chain requires deposits."""
+        with self._lock:
+            if time.time() - self._deposit_at < 30 and self._deposit:
+                return self._deposit
+        try:
+            r = self.http.get(f"{self.chain_url}/bond/{self.payout_address}")
+            r.raise_for_status()
+            d = r.json()
+            result = {
+                "bonded_coins": int(d.get("bonded_atoms") or 0) / ATOMS_PER_COIN,
+                "min_coins": int(d.get("min_bond_atoms") or 0) / ATOMS_PER_COIN,
+                "required": bool(d.get("bond_required")),
+                "can_validate": bool(d.get("can_validate")),
+                "unbonding_coins": sum(int(u.get("atoms") or 0) for u in d.get("unbonding") or []) / ATOMS_PER_COIN,
+                "unbond_delay_blocks": int(d.get("unbond_delay_blocks") or 0),
+                "error": None,
+            }
+        except Exception as exc:  # noqa: BLE001 - shown on the card
+            result = {**self._deposit, "error": f"deposit unavailable: {type(exc).__name__}"}
+        with self._lock:
+            self._deposit, self._deposit_at = result, time.time()
+        return result
+
+    def change_deposit(self, body: Any) -> dict[str, Any]:
+        """Bond or start unbonding `coins` from the payout wallet (a signed bond
+        transaction, wallet/bond.py). Raises ValueError with a reason to show."""
+        from wallet.bond import build_signed_bond
+
+        kind = str((body or {}).get("kind") or "")
+        if kind not in ("bond", "unbond"):
+            raise ValueError("kind must be bond or unbond")
+        try:
+            coins = float((body or {}).get("coins"))
+        except (TypeError, ValueError):
+            raise ValueError("enter an amount in HRH") from None
+        atoms = int(round(coins * ATOMS_PER_COIN))
+        if not atoms > 0 or coins != coins:
+            raise ValueError("the amount must be more than 0")
+        kp = self._payout_keypair()
+        if kp is None:
+            raise ValueError("the payout key is not on this machine, so this miner can't hold a deposit")
+        fee = BOND_FEE_ATOMS
+        if kind == "bond":
+            have = int(self.http.get(f"{self.chain_url}/wallet/balance/{self.payout_address}").json().get("atoms") or 0)
+            if atoms + fee > have:
+                raise ValueError(f"the wallet holds {have / ATOMS_PER_COIN:g} HRH; a deposit of {coins:g} "
+                                 f"needs {(atoms + fee) / ATOMS_PER_COIN:g} with the fee")
+        else:
+            bonded = int(self.http.get(f"{self.chain_url}/bond/{self.payout_address}").json().get("bonded_atoms") or 0)
+            if atoms > bonded:
+                raise ValueError(f"the deposit is {bonded / ATOMS_PER_COIN:g} HRH")
+        nonce = int(self.http.get(f"{self.chain_url}/wallet/nonce/{self.payout_address}").json()["next_nonce"])
+        tx = build_signed_bond(keypair=kp, from_address=self.payout_address, kind=kind, atoms=atoms,
+                               nonce=nonce, fee_atoms=fee)
+        r = self.http.post(f"{self.chain_url}/bond/send", json=tx.model_dump())
+        if r.status_code >= 400:
+            try:
+                why = r.json().get("detail") or r.text
+            except ValueError:
+                why = r.text
+            raise ValueError(f"the chain refused it: {why}")
+        with self._lock:
+            self._deposit_at = self._balance_at = 0.0  # show the change on the next poll
+        return {"txid": tx.txid, "kind": kind, "coins": coins}
 
     def frontier(self) -> dict[str, Any] | None:
         """Frontier retirement summary from the tracker, cached for 60 s."""
@@ -391,6 +476,8 @@ class MinerState:
             "models": {"choices": model_choices(), "locked": self.model_locked, "note": self.model_note},
             "limits": {"cpu_count": self.cpu_count, "machine_ram_gb": self.machine_ram_gb},
             "frontier": self.frontier(),
+            "deposit": self.deposit(),
+            "judging": self.judging(),
         }
 
     def _store(self):
@@ -556,6 +643,13 @@ def make_handler(state: MinerState, restart: Callable[[], None]) -> type[BaseHTT
                 except (OSError, subprocess.SubprocessError) as exc:
                     return self._json(500, {"error": f"could not open the wallet folder ({type(exc).__name__})"})
                 return self._json(200, {"opened": True})
+            if self.path == "/api/bond":
+                try:
+                    return self._json(200, state.change_deposit(body))
+                except ValueError as exc:
+                    return self._json(400, {"error": str(exc)})
+                except Exception as exc:  # noqa: BLE001 - shown on the card
+                    return self._json(502, {"error": f"could not reach the chain ({type(exc).__name__})"})
             if self.path.startswith("/api/ask/"):
                 return self._ask_post(self.path[len("/api/ask/"):], body)
             if self.path in ("/api/send/check", "/api/send"):  # signed with the Ask page's key
@@ -898,6 +992,18 @@ a{color:var(--acc);font-weight:700}
   <div id="seedbox"><button id="showseed">Show seed phrase</button>
   <p class="note">The seed phrase restores this wallet. Write it down on paper and keep it offline. Anyone who sees it can spend your coins.</p>
   <div id="seed"><code id="seedtext"></code></div></div></section>
+ <section class="card wide" id="bondcard"><h2>Judging others' work <svg class="ico"><use href="#i-check"/></svg></h2>
+  <div class="row"><span>Judging</span><span id="vjudging">–</span></div>
+  <div class="row"><span>Deposit</span><span id="vbonded">–</span></div>
+  <div class="row"><span>Being withdrawn</span><span id="vunbonding">–</span></div>
+  <p class="note" id="vnote"></p>
+  <div id="bondform" hidden>
+   <div class="askrow"><label>Amount (HRH)<br><input type="text" id="bamt" inputmode="decimal" autocomplete="off" style="width:100%"></label></div>
+   <button class="primary" id="bgo">Lock as deposit</button><button id="bout">Withdraw</button>
+   <p class="note warn" id="berr"></p>
+   <div class="notice" id="bdone" hidden><svg class="ico ok"><use href="#i-check"/></svg><span id="bdonetext"></span></div>
+   <p class="note">A deposit lets the chain draw this miner to judge other miners' answers, for a share of each block's reward. It is lost if this miner votes dishonestly. A withdrawal comes back after a waiting period, so a bad vote can still be caught.</p>
+  </div></section>
  <section class="card wide" id="sendcard" hidden><h2>Send coins <svg class="ico wallet"><use href="#i-send"/></svg></h2>
   <p class="note" id="sendoff" hidden>To send from this wallet, the page needs its key: pick the wallet file under <b>Ask a model</b> above.</p>
   <div id="sendform">
@@ -963,6 +1069,15 @@ function renderModels(){const m=models;if(!m)return;const sel=$("pickmodel"),ram
  const c=m.choices.find(x=>x.model_id===sel.value);
  $("modelnote").textContent=(m.note?m.note+" ":"")+(c&&sel.value!==modelNow?"Saving this switches the model on restart: it downloads "+(c.download_gb?c.download_gb+" GB ":"")+"and checks the file's hash first, and this page is away until that is done. If it fails, the miner goes back to its usual model.":"Only models with a pinned download are listed. Ones needing more RAM than you offer can't be picked: raise the RAM offered first.")}
 $("pickmodel").onchange=renderModels;
+function renderDeposit(d,judging){const f=v=>v!=null?(+v).toLocaleString(undefined,{maximumFractionDigits:4})+" HRH":"–";
+ $("vjudging").textContent=judging?"on":"off";$("vbonded").textContent=f(d.bonded_coins);$("vunbonding").textContent=f(d.unbonding_coins||0);
+ $("bondform").hidden=!judging;if(!$("bamt").value&&d.min_coins)$("bamt").value=d.min_coins;
+ $("vnote").textContent=d.error||(!judging?"Judging is off: it needs the payout key on this machine, and VALIDATE not set to 0.":
+  d.required?(d.can_validate?"This miner can be drawn to judge.":"The chain requires a deposit of at least "+f(d.min_coins)+" to judge. Until then this miner is never drawn."):
+  "No deposit is required yet. Once the chain requires one ("+f(d.min_coins)+"), a miner without it is never drawn.")}
+async function bond(kind){$("berr").textContent="";$("bdone").hidden=true;
+ try{const r=await post("/api/bond",{kind:kind,coins:$("bamt").value});$("bdonetext").textContent=(kind=="bond"?"Locked ":"Withdrawing ")+r.coins+" HRH. Transaction "+r.txid.slice(0,16)+"…; it shows here once it is in a block.";$("bdone").hidden=false}
+ catch(e){$("berr").textContent=e.message}}
 async function refresh(){let s;try{s=await (await fetch("/api/status")).json()}catch(e){$("sub").textContent="miner not reachable";setOnline(false);$("minebadge").hidden=true;return}
  $("sub").textContent=(s.model_id||"")+" · "+(s.miner_id||"");
  stopped=s.stopped;$("stopstart").textContent=stopped?"Start mining":"Stop mining";$("stopstart").className=stopped?"primary":"";
@@ -983,7 +1098,7 @@ async function refresh(){let s;try{s=await (await fetch("/api/status")).json()}c
  if((s.explorer_url||null)!==explorerUrl){explorerUrl=s.explorer_url||null;if(ask)renderHistory(ask.history||[])}
  $("seedbox").style.display=s.has_seed?"":"none";
  $("setnote").textContent=s.restart_needed?"Saved settings differ from what is running: restart the miner to apply.":"Changes apply when the miner restarts.";
- renderFrontier(s.frontier);
+ renderFrontier(s.frontier);renderDeposit(s.deposit||{},s.judging);
  if(!loaded){loaded=true;const L=s.limits,v={...s.running,...s.saved};
   $("threads").max=L.cpu_count;$("threads").value=v.n_threads||L.cpu_count;
   $("slots").value=v.n_parallel||4;$("ram").max=Math.max(1,Math.floor(L.machine_ram_gb||64));$("ram").value=Math.round(v.ram_gb||L.machine_ram_gb||8);
@@ -1000,6 +1115,8 @@ $("stopstart").onclick=async()=>{
  try{await post(stopped?"/api/start":"/api/stop")}catch(e){$("setnote").textContent=e.message}};
 $("showseed").onclick=async()=>{const box=$("seed");if(box.style.display==="block"){box.style.display="none";$("showseed").textContent="Show seed phrase";return}
  try{const j=await post("/api/seed");$("seedtext").textContent=j.seed;box.style.display="block";$("showseed").textContent="Hide seed phrase"}catch(e){$("seedtext").textContent=e.message;box.style.display="block"}};
+$("bgo").onclick=()=>bond("bond");
+$("bout").onclick=()=>{if(confirm("Start withdrawing "+$("bamt").value+" HRH of the deposit? It comes back after the waiting period, and below the minimum this miner stops being drawn to judge."))bond("unbond")};
 $("minercopy").onclick=()=>copyText($("miner").textContent,$("minercopy"));
 $("addrcopy").onclick=()=>copyText($("addr").textContent,$("addrcopy"));
 $("wopen").onclick=async()=>{$("wnote").textContent="";try{await post("/api/wallet/reveal");$("wnote").textContent="Opened the wallet folder."}catch(e){$("wnote").textContent=e.message}};
