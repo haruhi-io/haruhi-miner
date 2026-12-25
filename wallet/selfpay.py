@@ -51,6 +51,10 @@ from haruhi_wallet.tx import TransferTx, build_signed_transfer
 AUTO_MODELS = {None, "", "pouw-auto"}
 
 
+# An answer may take minutes; a gateway that is off should be given up on quickly.
+PAY_TIMEOUT = httpx.Timeout(300.0, connect=10.0)
+
+
 class SelfPayRefused(ValueError):
     """The gateway's payment request doesn't match what was asked for; nothing was signed."""
 
@@ -450,6 +454,27 @@ def chain_tip(chain_urls: list[str], client: httpx.Client) -> int | None:
     return best
 
 
+def first_chain(chain_urls: list[str], client: httpx.Client) -> tuple[str, int] | None:
+    """The first of these chain nodes that answers, with its tip (None if none does)."""
+    for url in chain_urls:
+        tip = chain_tip([url], client)
+        if tip is not None:
+            return url, tip
+    return None
+
+
+def default_model(gateways: list[str], client: httpx.Client) -> str | None:
+    """The default model of the first gateway that answers."""
+    for gw in gateways:
+        try:
+            r = client.get(f"{gw.rstrip('/')}/v1/models")
+            if r.status_code == 200:
+                return r.json().get("default_model")
+        except (httpx.HTTPError, ValueError):
+            continue
+    return None
+
+
 def rank_miners(chain_url: str, gateways: list[str], model: str, job_id: str, client: httpx.Client,
                 seal: bool = False) -> list[str]:
     """Payout addresses of miners serving `model`, in the order this wallet
@@ -525,7 +550,7 @@ def pay_and_run(
     priority_atoms: int = 0,
     confirm=None,
     client: httpx.Client | None = None,
-    chain_url: str | None = None,
+    chain_url: str | list[str] | None = None,
     seal: bool = False,
     pick_miner: bool | None = None,
     max_miner_skips: int = 2,
@@ -538,7 +563,11 @@ def pay_and_run(
     embed_input: Any = None,
 ) -> dict[str, Any]:
     """Prepare, check, sign, run, verify. `gateway` may be a list: the first
-    that takes the job is used (no single gateway can lock you out).
+    that takes the job is used (no single gateway can lock you out). It moves
+    on only before anything is signed, so one call never pays twice.
+    `chain_url` may be a list too: the first node that answers is used for
+    the whole job, and if it is a gateway's own (<gateway>/chain), that
+    gateway is asked first, so both sides see the same tip.
     `confirm(prepared) -> bool` may veto after the checks pass (e.g. to show
     the price first). `pick_miner` (default: on when sealing) makes this
     wallet choose the miner; if the first choices are refused it tries at
@@ -556,12 +585,17 @@ def pay_and_run(
     gateways = [gateway] if isinstance(gateway, str) else list(gateway)
     pick_miner = seal if pick_miner is None else pick_miner
     own = client is None
-    client = client or httpx.Client(timeout=300.0)
+    client = client or httpx.Client(timeout=PAY_TIMEOUT)
     try:
         job_id = uuid.uuid4().hex
-        tip = chain_tip([chain_url], client) if chain_url else None
-        if chain_url and tip is None:
-            raise SelfPayRefused(f"not signing: can't read the chain tip from {chain_url}")
+        chain_urls = [chain_url] if isinstance(chain_url, str) else list(chain_url or [])
+        chain_url, tip = None, None
+        if chain_urls:
+            found = first_chain(chain_urls, client)
+            if found is None:
+                raise SelfPayRefused(f"not signing: can't read the chain tip from {' or '.join(chain_urls)}")
+            chain_url, tip = found
+            gateways.sort(key=lambda g: f"{g.rstrip('/')}/chain" != chain_url.rstrip("/"))  # stable
         # "" lets the gateway choose. A set address pays that miner only,
         # which is how a wallet avoids paying out to itself.
         choices: list[str] = [miner_address] if miner_address else [""]
@@ -569,7 +603,7 @@ def pay_and_run(
             if not chain_url:
                 raise SelfPayRefused("not signing: choosing the miner needs a chain node (chain_url)")
             if model in AUTO_MODELS:
-                model = client.get(f"{gateways[0].rstrip('/')}/v1/models").json().get("default_model")
+                model = default_model(gateways, client)
             ranked = rank_miners(chain_url, gateways, model, job_id, client, seal=seal)
             if not ranked:
                 raise SelfPayRefused(f"not signing: no miner with work on chain is serving {model!r}")

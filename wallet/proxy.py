@@ -64,7 +64,7 @@ import httpx
 
 from haruhi_wallet import private_file
 from haruhi_wallet.keys import Keypair
-from wallet.selfpay import AUTO_MODELS, GatewayError, SelfPayRefused, pay_and_run
+from wallet.selfpay import AUTO_MODELS, PAY_TIMEOUT, GatewayError, SelfPayRefused, pay_and_run
 from wallet.terms import terms_from_error
 
 ATOMS_PER_COIN = 100_000_000
@@ -88,7 +88,7 @@ class BadRequest(ValueError):
 @dataclass
 class ProxyConfig:
     gateways: list[str]
-    chain_url: str | None  # None: check proofs without asking a chain node (tests only)
+    chain_url: str | list[str] | None  # a list: the first that answers, per job. None: no chain node (tests only)
     keypair: Keypair
     address: str
     token: str
@@ -180,7 +180,7 @@ class Proxy:
 
     def __init__(self, cfg: ProxyConfig, client: httpx.Client | None = None) -> None:
         self.cfg = cfg
-        self.client = client or httpx.Client(timeout=300.0)
+        self.client = client or httpx.Client(timeout=PAY_TIMEOUT)
         self.spent_atoms = 0
         self._job_lock = threading.Lock()  # one job per paying address at a time
         self._models: tuple[float, dict[str, Any]] | None = None

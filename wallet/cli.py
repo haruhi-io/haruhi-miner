@@ -16,6 +16,8 @@ from haruhi_wallet.store import WalletStore
 ATOMS_PER_COIN = 100_000_000
 # The chain's default MIN_TX_FEE_ATOMS (chain/node.py); a send below it is refused.
 DEFAULT_FEE_ATOMS = 1000
+# The public gateways, tried in this order until one answers.
+DEFAULT_GATEWAYS = "https://gateway.haruhi.io,https://gateway2.haruhi.io"
 
 
 def _store(path: str | None) -> WalletStore:
@@ -157,6 +159,24 @@ def _wallet_path(args: argparse.Namespace) -> Path:
     return Path(getattr(args, "wallet", None) or os.getenv("WALLET_PATH", "data/wallet.json"))
 
 
+def _gateways(args: argparse.Namespace) -> list[str]:
+    """--gateway, else $GATEWAY_URL, else our public gateways, in the order to try them."""
+    text = args.gateway or os.getenv("GATEWAY_URL") or DEFAULT_GATEWAYS
+    gateways = [g.strip().rstrip("/") for g in text.split(",") if g.strip()]
+    if not gateways:
+        raise SystemExit("no gateway given: set --gateway or GATEWAY_URL")
+    return gateways
+
+
+def _first_terms(gateways: list[str]) -> dict | None:
+    """The terms of the first gateway that answers (None if none does)."""
+    for gw in gateways:
+        terms = _gateway_terms(gw)
+        if terms is not None:
+            return terms
+    return None
+
+
 def _gateway_terms(gateway: str) -> dict | None:
     from wallet.terms import fetch_terms
 
@@ -171,11 +191,10 @@ def cmd_pay(args: argparse.Namespace) -> None:
 
     store = _store(args.wallet)
     acct = store.get(label=args.label)
-    gateways = [g.strip().rstrip("/") for g in
-                (args.gateway or os.getenv("GATEWAY_URL", "https://gateway.haruhi.io")).split(",") if g.strip()]
+    gateways = _gateways(args)
     chain_url = args.chain or os.getenv("CHAIN_URL")
     if not chain_url:
-        chain_url = gateways[0] + "/chain"
+        chain_url = [g + "/chain" for g in gateways]  # each job uses the first that answers
         print("[note] checking against the gateway's own view of the chain; pass --chain <a node you "
               "trust> so the gateway can't choose what this wallet sees", file=sys.stderr)
     prompt = args.prompt if args.prompt != "-" else sys.stdin.read()
@@ -202,7 +221,7 @@ def cmd_pay(args: argparse.Namespace) -> None:
     terms_store = tos.TermsStore(tos.store_path_for(_wallet_path(args)))
     ask = None if args.yes else tos.ask_on_terminal
     try:
-        accept = tos.resolve(_gateway_terms(gateways[0]), terms_store, args.accept_terms or "", ask)
+        accept = tos.resolve(_first_terms(gateways), terms_store, args.accept_terms or "", ask)
         for attempt in range(2):
             try:
                 out = pay_and_run(
@@ -237,6 +256,9 @@ def cmd_pay(args: argparse.Namespace) -> None:
         return
     print(out["choices"][0]["message"]["content"])
     p = out.get("pouw", {})
+    used = (p.get("record") or {}).get("gateway")
+    if used and used != gateways[0]:
+        print(f"[note] {gateways[0]} couldn't take the job; it went through {used}", file=sys.stderr)
     for problem in (p.get("verified") or {}).get("problems", []):
         print(f"[warning] {problem}", file=sys.stderr)
     print(f"\n[paid {p.get('charged_atoms', 0) / ATOMS_PER_COIN:.8f} HRH, payment {p.get('payment_txid', '')}]",
@@ -250,11 +272,10 @@ def cmd_proxy(args: argparse.Namespace) -> None:
 
     store = _store(args.wallet)
     acct = store.get(label=args.label)
-    gateways = [g.strip().rstrip("/") for g in
-                (args.gateway or os.getenv("GATEWAY_URL", "https://gateway.haruhi.io")).split(",") if g.strip()]
+    gateways = _gateways(args)
     chain_url = args.chain or os.getenv("CHAIN_URL")
     if not chain_url:
-        chain_url = gateways[0] + "/chain"
+        chain_url = [g + "/chain" for g in gateways]  # each job uses the first that answers
         print("[note] checking answers against the gateway's own view of the chain; pass --chain <a node "
               "you trust> so the gateway can't choose what this wallet sees", file=sys.stderr)
     if args.max_coins is None or args.max_coins <= 0:
@@ -265,7 +286,7 @@ def cmd_proxy(args: argparse.Namespace) -> None:
     # Non-interactive: the gateway's terms must already be accepted, by
     # --accept-terms or earlier with `wallet pay`. No prompt here.
     terms_store = tos.TermsStore(tos.store_path_for(wallet_path))
-    terms = _gateway_terms(gateways[0])
+    terms = _first_terms(gateways)
     try:
         accept = tos.resolve(terms, terms_store, args.accept_terms or "", None)
     except tos.TermsNotAccepted as exc:
@@ -462,7 +483,7 @@ def main(argv: list[str] | None = None) -> None:
     p_pay.add_argument("prompt", help="What to ask ('-' reads it from stdin)")
     p_pay.add_argument("--label", default="default", help="Paying account label")
     p_pay.add_argument("--gateway", help="Gateway URL, or several comma-separated to fall back on "
-                       "(default $GATEWAY_URL or https://gateway.haruhi.io)")
+                       "(default $GATEWAY_URL or both public gateways)")
     p_pay.add_argument("--chain", help="Chain URL to check the answer's validators against "
                        "(default $CHAIN_URL or <gateway>/chain)")
     p_pay.add_argument("--model", help="Model id (default: the gateway's default; pouw-auto = largest within budget)")
@@ -491,7 +512,7 @@ def main(argv: list[str] | None = None) -> None:
     p_proxy.add_argument("--budget-coins", type=float, dest="budget_coins",
                          help="Most HRH to spend in all before the proxy refuses further requests")
     p_proxy.add_argument("--gateway", help="Gateway URL, or several comma-separated to fall back on "
-                         "(default $GATEWAY_URL or https://gateway.haruhi.io)")
+                         "(default $GATEWAY_URL or both public gateways)")
     p_proxy.add_argument("--chain", help="Chain URL to check answers against (default $CHAIN_URL or <gateway>/chain)")
     p_proxy.add_argument("--host", default="127.0.0.1",
                          help="Address to listen on (default 127.0.0.1: only this machine)")
