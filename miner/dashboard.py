@@ -197,6 +197,51 @@ def mark_stopped(data_dir: Path, stopped: bool) -> None:
         os.environ.pop(STOPPED_ENV, None)
 
 
+class AllPulls:
+    """One view of the pull clients of every gateway this miner serves, for the page."""
+
+    def __init__(self, pulls: list[Any]) -> None:
+        self.pulls = pulls
+
+    @staticmethod
+    def _live(pull: Any) -> bool:
+        return pull.last_ok_at is not None and time.time() - pull.last_ok_at < CONNECTED_S
+
+    def _latest(self, name: str) -> float | None:
+        return max((v for p in self.pulls if (v := getattr(p, name)) is not None), default=None)
+
+    @property
+    def miner_id(self) -> str | None:
+        return next((p.miner_id for p in self.pulls if p.miner_id), None)
+
+    @property
+    def jobs_done(self) -> int:
+        return sum(p.jobs_done for p in self.pulls)
+
+    @property
+    def jobs_failed(self) -> int:
+        return sum(p.jobs_failed for p in self.pulls)
+
+    @property
+    def last_ok_at(self) -> float | None:
+        return self._latest("last_ok_at")
+
+    @property
+    def last_job_at(self) -> float | None:
+        return self._latest("last_job_at")
+
+    @property
+    def last_error(self) -> str | None:
+        return next((p.last_error for p in self.pulls if p.last_error), None)
+
+    @property
+    def gateways(self) -> str:
+        """Every gateway; while one answers, those whose polls fail are marked."""
+        some = any(self._live(p) for p in self.pulls)
+        return ", ".join(p.gateway + (" (not answering)" if some and p.last_error and not self._live(p) else "")
+                         for p in self.pulls)
+
+
 class StoppedPull:
     """Stands in for the pull client while mining is stopped: no gateway, no jobs."""
 
@@ -284,6 +329,7 @@ def reveal_wallet_folder(path: Path) -> None:
 
 
 BOND_FEE_ATOMS = 1000  # the chain's MIN_TX_FEE_ATOMS
+CONNECTED_S = 90  # a poll answered this recently counts as connected (a poll waits 25 s)
 
 
 class MinerState:
@@ -293,7 +339,9 @@ class MinerState:
                  payout_address: str, data_dir: Path, wallet_path: Path | None,
                  machine_ram_gb: float | None, http: Any = None,
                  frontier_url: str = "", frontier_link: str = "", stopped: bool = False,
-                 model_locked: bool = False, model_note: str = "") -> None:
+                 model_locked: bool = False, model_note: str = "", route: Any = None) -> None:
+        from miner.route import Route
+
         # Frontier card: only on the founder's box, where FRONTIER_TRACKER_URL
         # points at scripts/frontier_tracker.py. Outside miners never see it.
         self.frontier_url = frontier_url.rstrip("/")
@@ -306,7 +354,7 @@ class MinerState:
         self.model_locked = model_locked  # MODEL_PATH set: the picker is off
         self.model_note = model_note  # why a picked model was dropped at start, if it was
         self.gateway = gateway
-        self.chain_url = chain_url.rstrip("/")
+        self.route = route or Route([gateway], [chain_url])  # which gateway and chain to ask now
         self.payout_address = payout_address
         self.data_dir = data_dir
         self.wallet_path = wallet_path
@@ -327,7 +375,7 @@ class MinerState:
             if time.time() - self._balance_at < 30 and self._balance:
                 return self._balance
         try:
-            r = self.http.get(f"{self.chain_url}/wallet/balance/{self.payout_address}")
+            r = self.http.get(f"{self.route.pick()[1]}/wallet/balance/{self.payout_address}")
             r.raise_for_status()
             atoms = int(r.json().get("atoms") or 0)
             result = {"atoms": atoms, "coins": atoms / ATOMS_PER_COIN, "error": None}
@@ -357,7 +405,7 @@ class MinerState:
             if time.time() - self._deposit_at < 30 and self._deposit:
                 return self._deposit
         try:
-            r = self.http.get(f"{self.chain_url}/bond/{self.payout_address}")
+            r = self.http.get(f"{self.route.pick()[1]}/bond/{self.payout_address}")
             r.raise_for_status()
             d = r.json()
             result = {
@@ -394,19 +442,20 @@ class MinerState:
         if kp is None:
             raise ValueError("the payout key is not on this machine, so this miner can't hold a deposit")
         fee = BOND_FEE_ATOMS
+        chain = self.route.pick(fresh=True)[1]  # one node for the nonce and the send
         if kind == "bond":
-            have = int(self.http.get(f"{self.chain_url}/wallet/balance/{self.payout_address}").json().get("atoms") or 0)
+            have = int(self.http.get(f"{chain}/wallet/balance/{self.payout_address}").json().get("atoms") or 0)
             if atoms + fee > have:
                 raise ValueError(f"the wallet holds {have / ATOMS_PER_COIN:g} HRH; a deposit of {coins:g} "
                                  f"needs {(atoms + fee) / ATOMS_PER_COIN:g} with the fee")
         else:
-            bonded = int(self.http.get(f"{self.chain_url}/bond/{self.payout_address}").json().get("bonded_atoms") or 0)
+            bonded = int(self.http.get(f"{chain}/bond/{self.payout_address}").json().get("bonded_atoms") or 0)
             if atoms > bonded:
                 raise ValueError(f"the deposit is {bonded / ATOMS_PER_COIN:g} HRH")
-        nonce = int(self.http.get(f"{self.chain_url}/wallet/nonce/{self.payout_address}").json()["next_nonce"])
+        nonce = int(self.http.get(f"{chain}/wallet/nonce/{self.payout_address}").json()["next_nonce"])
         tx = build_signed_bond(keypair=kp, from_address=self.payout_address, kind=kind, atoms=atoms,
                                nonce=nonce, fee_atoms=fee)
-        r = self.http.post(f"{self.chain_url}/bond/send", json=tx.model_dump())
+        r = self.http.post(f"{chain}/bond/send", json=tx.model_dump())
         if r.status_code >= 400:
             try:
                 why = r.json().get("detail") or r.text
@@ -440,7 +489,7 @@ class MinerState:
         now = time.time()
         p, w = self.pull, self.worker
         last_ok = getattr(p, "last_ok_at", None)
-        connected = last_ok is not None and now - last_ok < 90
+        connected = last_ok is not None and now - last_ok < CONNECTED_S
         running = {
             "n_threads": getattr(w, "n_threads", None),
             "n_parallel": getattr(w, "parallel", None),
@@ -452,7 +501,7 @@ class MinerState:
             "stopped": self.stopped,
             "checks_pending": w.checks_pending() if hasattr(w, "checks_pending") else None,
             "miner_id": p.miner_id or getattr(w, "miner_id", None),
-            "gateway": self.gateway,
+            "gateway": getattr(p, "gateways", None) or self.gateway,
             "connected": connected,
             "last_ok_age_s": None if last_ok is None else round(now - last_ok),
             "last_error": getattr(p, "last_error", None),

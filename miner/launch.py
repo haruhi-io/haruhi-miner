@@ -189,7 +189,7 @@ def main(argv: list[str] | None = None) -> int:
     chains = [c.strip() for c in os.getenv("CHAIN_URL", "").split(",") if c.strip()]
     if stopped:
         # Nothing to drain: no jobs in hand. Reveals for earlier jobs keep going.
-        if not _start_dashboard(dashboard, worker, dashboard.StoppedPull(worker.miner_id), gateways[0],
+        if not _start_dashboard(dashboard, worker, dashboard.StoppedPull(worker.miner_id), gateways, chains,
                                 address, data_dir, request_restart, stopped=True,
                                 model_locked=bool(args.model_path)):
             dashboard.mark_stopped(data_dir, False)
@@ -205,8 +205,8 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     pulls = [PullClient(worker, g, identity) for g in gateways]
     pull = pulls[0]
-    _start_dashboard(dashboard, worker, pull, gateways[0], address, data_dir, request_restart,
-                     model_locked=bool(args.model_path), model_note=model_note)
+    _start_dashboard(dashboard, worker, dashboard.AllPulls(pulls), gateways, chains, address, data_dir,
+                     request_restart, model_locked=bool(args.model_path), model_note=model_note)
     _start_validator(address, data_dir, gateways, stop, worker)
     _start_reveals(worker, chains + [g + "/chain" for g in gateways], stop)
     print(f"[miner] serving {args.model_id} with {worker.parallel} slots on {len(gateways)} gateway(s); "
@@ -295,8 +295,8 @@ def _load_model(args, usual_model: str, dashboard, data_dir: Path) -> tuple[Path
         return ensure_model(usual_model, models_dir), note
 
 
-def _start_dashboard(dashboard, worker, pull, gateway: str, address: str, data_dir: Path,
-                     restart, stopped: bool = False, model_locked: bool = False,
+def _start_dashboard(dashboard, worker, pull, gateways: list[str], chains: list[str], address: str,
+                     data_dir: Path, restart, stopped: bool = False, model_locked: bool = False,
                      model_note: str = "") -> bool:
     if os.getenv("DASHBOARD", "1").strip().lower() in ("0", "false", "no", "off"):
         return False
@@ -304,11 +304,15 @@ def _start_dashboard(dashboard, worker, pull, gateway: str, address: str, data_d
 
     host = os.getenv("DASHBOARD_HOST", "127.0.0.1")
     port = int(os.getenv("DASHBOARD_PORT") or 8765)
+    from miner.route import Route
+
+    route = Route(gateways, chains)
+    gateway, chain_url = route.fallback
     state = dashboard.MinerState(
         worker=worker,
         pull=pull,
-        gateway=gateway,
-        chain_url=os.getenv("CHAIN_URL") or gateway.rstrip("/") + "/chain",
+        gateway=", ".join(gateways),
+        chain_url=chain_url,
         payout_address=address,
         data_dir=data_dir,
         wallet_path=_local_wallet_for(address, data_dir / "wallet.json"),
@@ -318,11 +322,12 @@ def _start_dashboard(dashboard, worker, pull, gateway: str, address: str, data_d
         stopped=stopped,
         model_locked=model_locked,
         model_note=model_note,
+        route=route,
     )
     from miner import ask
 
-    state.ask = ask.from_env(gateway=gateway, chain_url=state.chain_url, payout_address=address,
-                             wallet_path=state.wallet_path, data_dir=data_dir)
+    state.ask = ask.from_env(gateway=gateway, chain_url=chain_url, payout_address=address,
+                             wallet_path=state.wallet_path, data_dir=data_dir, route=route)
     try:
         dashboard.start(state, host, port, restart=restart)
     except OSError as exc:  # port taken: mining matters more than the page

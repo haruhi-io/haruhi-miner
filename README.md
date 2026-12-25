@@ -43,7 +43,8 @@ Then open **http://127.0.0.1:8765/** in a browser on the same computer to see yo
 
 A gateway hands out jobs and passes your answers on. Your miner can serve
 several at once: give `GATEWAY_URL` every gateway, comma-separated, and it
-pulls from all of them. If one goes down, the others keep it earning.
+pulls from all of them. If one goes down, the others keep it earning,
+and the dashboard switches to one that answers.
 
 ```sh
 -e GATEWAY_URL=https://gateway.haruhi.io,https://gateway2.haruhi.io,https://gateway.example.org

@@ -274,11 +274,11 @@ class AskService:
                  wallet_path: Path | None, data_dir: Path,
                  client_factory: Callable[[float], Any] | None = None,
                  clock: Callable[[], float] = time.time, accept_terms: str = "",
-                 ask_wallet: str = "") -> None:
+                 ask_wallet: str = "", route: Any = None) -> None:
+        from miner.route import Route
         from wallet.terms import TermsStore, store_path_for
 
-        self.gateway = gateway.rstrip("/")
-        self.chain_url = chain_url.rstrip("/")
+        self.route = route or Route([gateway], [chain_url])  # which gateway and chain to ask now
         self.address = payout_address
         self.data_dir = data_dir
         self.wallet_path: Path | None = None    # the file the key came from (None: in memory only)
@@ -295,11 +295,13 @@ class AskService:
         self._sends: list[dict[str, Any]] = []  # this run's transfers, newest first (memory only)
         self._models: list[dict[str, Any]] = []
         self._models_at = 0.0
+        self._models_from = ""                  # the gateway they came from; same for the terms
         self.accept_terms_flag = accept_terms.strip()
         self._terms_store_for = lambda p: TermsStore(store_path_for(p) if p else data_dir / "terms.json")
         self.terms_store = self._terms_store_for(None)
         self._terms: dict[str, Any] | None = None
         self._terms_at = 0.0
+        self._terms_from = ""
         self._load_key(wallet_path, ask_wallet.strip())
 
     # ------------------------------------------------------------ the key
@@ -462,15 +464,16 @@ class AskService:
 
     def models(self) -> list[dict[str, Any]]:
         """Models the network serves now, with a price estimate per token limit (cached 60 s)."""
+        gateway = self.route.pick()[0]
         with self._lock:
-            if self._models and self._now() - self._models_at < 60:
+            if self._models and self._models_from == gateway and self._now() - self._models_at < 60:
                 return self._models
         with self._client(10.0) as c:
-            r = c.get(f"{self.gateway}/v1/models")
+            r = c.get(f"{gateway}/v1/models")
             r.raise_for_status()
             body = r.json()
             try:
-                offers = c.get(f"{self.gateway}/v1/capacity").json().get("offers", [])
+                offers = c.get(f"{gateway}/v1/capacity").json().get("offers", [])
             except Exception:  # noqa: BLE001 - only used to label models
                 offers = None
         servers: dict[str, set[str]] = {}
@@ -490,7 +493,7 @@ class AskService:
                         "self_only": offers is not None and servers.get(m["id"], set()) == {self.address},
                         "estimate": {str(n): per_1k * n / 1000 / ATOMS_PER_COIN for n in TOKEN_CHOICES}})
         with self._lock:
-            self._models, self._models_at = out, self._now()
+            self._models, self._models_at, self._models_from = out, self._now(), gateway
         return out
 
     # ------------------------------------------------------------ terms
@@ -498,13 +501,15 @@ class AskService:
         """The gateway's terms (cached 60 s); None if it can't be asked."""
         from wallet.terms import fetch_terms
 
+        gateway = self.route.pick()[0]
         with self._lock:
-            if not fresh and self._terms is not None and self._now() - self._terms_at < 60:
+            if not fresh and self._terms is not None and self._terms_from == gateway \
+                    and self._now() - self._terms_at < 60:
                 return self._terms
         with self._client(10.0) as c:
-            t = fetch_terms(self.gateway, c)
+            t = fetch_terms(gateway, c)
         with self._lock:
-            self._terms, self._terms_at = t, self._now()
+            self._terms, self._terms_at, self._terms_from = t, self._now(), gateway
         return t
 
     def _accepted_version(self, terms: dict[str, Any] | None) -> str:
@@ -571,8 +576,9 @@ class AskService:
     def _balance_atoms(self) -> int | None:
         """This wallet's balance on chain; None if the chain can't be read."""
         try:
+            chain = self.route.pick()[1]
             with self._client(10.0) as c:
-                r = c.get(f"{self.chain_url}/wallet/balance/{self.address}")
+                r = c.get(f"{chain}/wallet/balance/{self.address}")
                 r.raise_for_status()
                 return int(r.json().get("atoms") or 0)
         except Exception:  # noqa: BLE001 - only adds a line to a message
@@ -615,6 +621,7 @@ class AskService:
         if max_tokens not in TOKEN_CHOICES:
             raise AskError(f"answer length must be one of {list(TOKEN_CHOICES)} tokens")
         model = str(body.get("model") or "")
+        gateway, chain = self.route.pick(fresh=True)  # this quote stays with them, payment included
         live = {m["id"]: m for m in self.models()}
         if model not in live:
             raise AskError(f"{model or 'that model'} isn't being served right now")
@@ -631,10 +638,10 @@ class AskService:
         job_id = uuid.uuid4().hex
         try:
             with self._client(30.0) as c:
-                tip = chain_tip([self.chain_url], c)
+                tip = chain_tip([chain], c)
                 if tip is None:
-                    raise AskError(f"can't read the chain tip from {self.chain_url}", 502)
-                prepared = prepare(self.gateway, address=self.address, messages=messages, model=model,
+                    raise AskError(f"can't read the chain tip from {chain}", 502)
+                prepared = prepare(gateway, address=self.address, messages=messages, model=model,
                                    max_tokens=max_tokens, temperature=TEMPERATURE, max_atoms=cap,
                                    client=c, job_id=job_id, seed_height=tip, accept_terms=accept)
             if prepared.get("bootstrap") and prepared.get("payment") is None:
@@ -671,7 +678,8 @@ class AskService:
         }
         with self._lock:
             self._quote = {**quote, "_prepared": prepared, "_pay": pay, "_messages": messages,
-                           "_prompt": prompt, "_expires_at": self._now() + QUOTE_TTL_S}
+                           "_prompt": prompt, "_gateway": gateway, "_chain": chain,
+                           "_expires_at": self._now() + QUOTE_TTL_S}
         return quote
 
     def cancel(self) -> None:
@@ -705,8 +713,8 @@ class AskService:
             tx = None if q["_pay"].get("bootstrap") else sign_request(q["_pay"], keypair)
             try:
                 with self._client(300.0) as c:
-                    out = run(self.gateway, job_id, tx, client=c)
-                    problems = verify_answer(out, q["_prepared"]["job_commitment"], self.chain_url, c,
+                    out = run(q["_gateway"], job_id, tx, client=c)
+                    problems = verify_answer(out, q["_prepared"]["job_commitment"], q["_chain"], c,
                                              seed_height=q["_prepared"]["job"].get("seed_height"))
             except GatewayError as exc:
                 raise AskError(_gateway_message(exc, paying=True), 502) from None
@@ -736,12 +744,12 @@ class AskService:
 
 
     # ------------------------------------------------------------ sending coins
-    def _spendable(self, client: Any) -> dict[str, int]:
+    def _spendable(self, client: Any, chain: str) -> dict[str, int]:
         """Balance, what pending spends already claim, the next nonce and the fee, from the chain."""
         try:
-            bal = client.get(f"{self.chain_url}/wallet/balance/{self.address}")
+            bal = client.get(f"{chain}/wallet/balance/{self.address}")
             bal.raise_for_status()
-            n = client.get(f"{self.chain_url}/wallet/nonce/{self.address}")
+            n = client.get(f"{chain}/wallet/nonce/{self.address}")
             n.raise_for_status()
             nonce = n.json()
             balance = int(bal.json().get("atoms") or 0)
@@ -751,7 +759,7 @@ class AskService:
             raise AskError(f"can't read this wallet's balance from the chain ({type(exc).__name__}); "
                            "try again in a moment", 502) from None
         try:
-            w = client.get(f"{self.chain_url}/work/pending")
+            w = client.get(f"{chain}/work/pending")
             w.raise_for_status()
             fee = int(w.json().get("min_tx_fee_atoms") or DEFAULT_FEE_ATOMS)
         except Exception:  # noqa: BLE001 - the chain's default; it refuses a fee too low anyway
@@ -784,7 +792,7 @@ class AskService:
         else:
             to, memo = self._send_fields(body)
         with self._client(15.0) as c:
-            s = self._spendable(c)
+            s = self._spendable(c, self.route.pick()[1])
         if send_all:
             atoms = s["available"] - s["fee"]
             if atoms <= 0:
@@ -823,8 +831,9 @@ class AskService:
             # An open price was signed for by the gateway with the nonce this send takes.
             self._quote, self._busy, keypair = None, True, self._keypair
         try:
+            chain = self.route.pick(fresh=True)[1]  # one node for the nonce and the send
             with self._client(15.0) as c:
-                s = self._spendable(c)
+                s = self._spendable(c, chain)
                 if fee < s["fee"]:
                     raise AskError(f"the chain's fee is now {hrh(s['fee'])}; review the transfer again", 409)
                 if atoms + fee > s["available"]:
@@ -833,7 +842,7 @@ class AskService:
                 tx = build_signed_transfer(keypair=keypair, from_address=self.address, to_address=to,
                                            atoms=atoms, nonce=s["nonce"], fee_atoms=fee, memo=memo)
                 try:
-                    r = c.post(f"{self.chain_url}/tx/send", json=tx.model_dump())
+                    r = c.post(f"{chain}/tx/send", json=tx.model_dump())
                 except httpx.HTTPError as exc:
                     raise AskError(f"lost the chain while sending ({type(exc).__name__}). It may still "
                                    f"have arrived: look for transaction {tx.txid[:16]}… on the explorer "
@@ -892,10 +901,10 @@ def _gateway_message(exc: Exception, paying: bool) -> str:
 
 
 def from_env(*, gateway: str, chain_url: str, payout_address: str, wallet_path: Path | None,
-             data_dir: Path) -> AskService | None:
+             data_dir: Path, route: Any = None) -> AskService | None:
     if os.getenv("ASK", "1").strip().lower() in ("0", "false", "no", "off"):
         return None
     return AskService(gateway=gateway, chain_url=chain_url, payout_address=payout_address,
                       wallet_path=wallet_path, data_dir=data_dir,
                       accept_terms=os.getenv("ASK_ACCEPT_TERMS", ""),
-                      ask_wallet=os.getenv("ASK_WALLET", ""))
+                      ask_wallet=os.getenv("ASK_WALLET", ""), route=route)
